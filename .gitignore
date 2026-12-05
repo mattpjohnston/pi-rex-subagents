@@ -1,0 +1,6 @@
+node_modules/
+.harness-runs/
+*.jsonl
+auth.json
+.DS_Store
+.work/
