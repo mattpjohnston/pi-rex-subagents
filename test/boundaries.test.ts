@@ -64,7 +64,7 @@ function fakeHost() {
   return { pi: pi as unknown as ExtensionAPI, tools, commands };
 }
 
-describe("boundaries the instructions used to state", () => {
+describe("extension boundaries", () => {
   let dir: string | undefined;
   let prevState: string | undefined;
   let prevRun: string | undefined;
@@ -103,7 +103,8 @@ describe("boundaries the instructions used to state", () => {
   it("reads program_status from Rex and does not touch the filesystem", () => {
     const src = readFileSync("rex/next_waiting.lua", "utf8");
     expect(src).toContain("com.superlogical.terminal.program_status");
-    expect(src).not.toMatch(/\bio\.(open|lines|popen)\b/);
-    expect(src).not.toMatch(/\bos\.(execute|remove|rename)\b/);
+    expect(src).not.toMatch(/\bio\./);
+    expect(src).not.toMatch(/\bos\./);
+    expect(src).not.toMatch(/\bloadfile\s*\(/);
   });
 });
