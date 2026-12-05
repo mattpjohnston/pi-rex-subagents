@@ -15,6 +15,7 @@ import {
   coalesceDelayMs,
   ConcurrencyGate,
   deliveredRunIds,
+  DISMISSED_TYPE,
   formatCancelOutcome,
   formatRunResult,
   LaunchInput,
@@ -317,6 +318,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const liveRuns = new Map<string, ActiveRun>();
   const reservedRepos = new Map<string, { id: string; label: string }>();
   const inflightDeliveries = new Set<string>();
+  const suppressedDeliveries = new Set<string>();
   let deliveryQueue: Promise<unknown> = Promise.resolve();
   let context: ExtensionContext | undefined;
   let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -341,61 +343,90 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context.ui.notify(notice, "warning");
   };
 
-  /** Serialized so overlapping timer/boundary events never double-deliver the same run. */
-  const collectPending = (ctx: ExtensionContext) => {
-    const next = deliveryQueue.then(async () => {
-      const sessionId = ctx.sessionManager.getSessionId();
-      const delivered = deliveredRunIds(ctx.sessionManager.getBranch());
-      for (const id of inflightDeliveries) if (delivered.has(id)) inflightDeliveries.delete(id);
-
-      const ready: { run: RunRecord; result: Awaited<ReturnType<typeof readResult>> }[] = [];
-      for (const run of await listRuns()) {
-        if (run.parentSessionId !== sessionId || !run.background || !isTerminal(run.status))
-          continue;
-        if (delivered.has(run.id) || inflightDeliveries.has(run.id)) continue;
-        ready.push({ run, result: await readResult(run.id) });
-      }
-      if (ready.length === 0) return null;
-      const packed = packBatchResults(ready);
-      if (packed.runIds.length === 0) return null;
-      for (const id of packed.runIds) inflightDeliveries.add(id);
-      return packed;
-    });
+  const enqueueDelivery = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = deliveryQueue.then(fn, fn);
     deliveryQueue = next.catch(() => undefined);
     return next;
   };
 
-  const deliverPending = async (ctx: ExtensionContext, triggerTurn: boolean) => {
-    const packed = await collectPending(ctx);
-    if (!packed) return;
-    pi.sendMessage(
-      {
-        customType: RESULTS_TYPE,
-        content: packed.content,
-        display: true,
-        details: { runIds: packed.runIds, summaries: packed.summaries },
-      },
-      { triggerTurn, deliverAs: "followUp" },
-    );
+  const collectPendingLocked = async (ctx: ExtensionContext) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const delivered = deliveredRunIds(ctx.sessionManager.getBranch());
+    for (const id of inflightDeliveries) if (delivered.has(id)) inflightDeliveries.delete(id);
+
+    const ready: { run: RunRecord; result: Awaited<ReturnType<typeof readResult>> }[] = [];
+    for (const run of await listRuns()) {
+      if (run.parentSessionId !== sessionId || !run.background || !isTerminal(run.status)) {
+        continue;
+      }
+      if (
+        delivered.has(run.id) ||
+        inflightDeliveries.has(run.id) ||
+        suppressedDeliveries.has(run.id)
+      ) {
+        continue;
+      }
+      const result = await readResult(run.id).catch(() => null);
+      ready.push({ run, result });
+    }
+    if (ready.length === 0) return null;
+    const packed = packBatchResults(ready);
+    if (packed.runIds.length === 0) return null;
+    for (const id of packed.runIds) inflightDeliveries.add(id);
+    return { ...packed, hasMore: packed.runIds.length < ready.length };
   };
 
   const scheduleDelivery = () => {
     if (!context || !context.isIdle() || coalesceTimer) return;
     coalesceTimer = setTimeout(() => {
       coalesceTimer = undefined;
-      if (context?.isIdle()) void deliverPending(context, true);
+      if (context?.isIdle()) void deliverPending(context, true).catch(() => undefined);
     }, coalesceDelayMs());
   };
+
+  /** Serialized so overlapping timer/boundary events never double-deliver or strand batches. */
+  const deliverPending = (
+    ctx: ExtensionContext,
+    triggerTurn: boolean,
+    options?: { clearInflight?: boolean },
+  ): Promise<void> =>
+    enqueueDelivery(async () => {
+      if (options?.clearInflight) inflightDeliveries.clear();
+      for (;;) {
+        const packed = await collectPendingLocked(ctx);
+        if (!packed) return;
+        try {
+          pi.sendMessage(
+            {
+              customType: RESULTS_TYPE,
+              content: packed.content,
+              display: true,
+              details: { runIds: packed.runIds, summaries: packed.summaries },
+            },
+            { triggerTurn, deliverAs: "followUp" },
+          );
+        } catch (error) {
+          for (const id of packed.runIds) inflightDeliveries.delete(id);
+          throw error;
+        }
+        if (triggerTurn) {
+          if (packed.hasMore) scheduleDelivery();
+          return;
+        }
+        if (!packed.hasMore) return;
+      }
+    });
 
   const injectAtBoundary = async (
     event: { entries: SessionBoundaryDraft[]; outcome: string },
     ctx: ExtensionContext,
   ) => {
     if (event.outcome !== "completed") return;
-    const packed = await collectPending(ctx);
+    const packed = await enqueueDelivery(() => collectPendingLocked(ctx));
     if (!packed) return;
     clearTimeout(coalesceTimer);
     coalesceTimer = undefined;
+    if (packed.hasMore) scheduleDelivery();
     return {
       entries: [
         ...event.entries,
@@ -491,7 +522,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         onWaiting: notifyWaiting,
       });
       void handle.done.then(
-        () => scheduleDelivery(),
+        () => {
+          if (!suppressedDeliveries.has(run.id)) scheduleDelivery();
+        },
         () => undefined,
       );
     }
@@ -522,10 +555,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context = ctx;
     clearTimeout(coalesceTimer);
     coalesceTimer = undefined;
-    // Anything committed by boundary hooks is now on the branch; clear any rejected drafts so they retry.
-    inflightDeliveries.clear();
-    if (event.aborted) return;
-    await deliverPending(ctx, true);
+    // Anything committed by boundary hooks is now on the branch; clear rejected drafts inside deliveryQueue.
+    if (event.aborted) {
+      await enqueueDelivery(async () => {
+        inflightDeliveries.clear();
+      });
+      return;
+    }
+    await deliverPending(ctx, true, { clearInflight: true });
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -544,7 +581,21 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context = undefined;
   });
 
-  registerCommands(pi, liveRuns, updateWidget);
+  const cancelRunByUser = async (active: ActiveRun): Promise<RunRecord["status"]> => {
+    suppressedDeliveries.add(active.run.id);
+    const outcome = await active.cancel();
+    if (outcome === "cancelled" || outcome === "taken_over") {
+      pi.appendEntry(DISMISSED_TYPE, { runIds: [active.run.id] });
+    } else {
+      suppressedDeliveries.delete(active.run.id);
+      if (isTerminal(outcome) && active.run.background && context?.isIdle()) {
+        scheduleDelivery();
+      }
+    }
+    return outcome;
+  };
+
+  registerCommands(pi, liveRuns, updateWidget, cancelRunByUser);
 
   pi.registerTool({
     name: "subagent",
@@ -581,7 +632,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
       if (handle.run.background) {
         void handle.done.then(
-          () => scheduleDelivery(),
+          () => {
+            if (!suppressedDeliveries.has(handle.run.id)) scheduleDelivery();
+          },
           () => undefined,
         );
         const rexInfo = handle.run.rex
@@ -673,11 +726,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
             details: undefined,
           };
         }
+        suppressedDeliveries.add(target.id);
         const outcome = await active.cancel();
         updateWidget();
+        const dismissed = outcome === "cancelled" || outcome === "taken_over";
+        if (!dismissed) suppressedDeliveries.delete(target.id);
         return {
           content: [{ type: "text" as const, text: formatCancelOutcome(target, outcome).text }],
-          details: undefined,
+          details: dismissed ? { runIds: [target.id] } : undefined,
         };
       }
 
@@ -723,10 +779,21 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       }
 
       const packed = packBatchResults(ids.flatMap((id) => doneItems.get(id) ?? []));
-      const pending = ids.filter((id) => !packed.runIds.includes(id));
-      const suffix = pending.length
-        ? `\n\nStill running: ${pending.join(", ")}. Their results will arrive automatically.`
-        : "";
+      const overflowed = ids.filter((id) => doneItems.has(id) && !packed.runIds.includes(id));
+      const stillRunning = ids.filter((id) => !doneItems.has(id));
+      const notes: string[] = [];
+      if (overflowed.length > 0) {
+        notes.push(
+          `Finished but omitted due to output limit: ${overflowed.join(", ")}. Their results will arrive automatically.`,
+        );
+        scheduleDelivery();
+      }
+      if (stillRunning.length > 0) {
+        notes.push(
+          `Still running: ${stillRunning.join(", ")}. Their results will arrive automatically.`,
+        );
+      }
+      const suffix = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
       return {
         content: [
           { type: "text" as const, text: (packed.content || "No runs finished yet.") + suffix },

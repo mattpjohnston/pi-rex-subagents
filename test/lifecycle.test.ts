@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import registerExtension from "../src/index.ts";
+import { RESULTS_TYPE } from "../src/launch.ts";
 import { readRun, writeResult, writeRun, type RunRecord } from "../src/store.ts";
 
 let tmp: string;
@@ -51,6 +52,8 @@ function createHarness() {
   const eventBus = new Map<string, Set<(data: unknown) => void>>();
   const sentMessages: { message: unknown; options: unknown }[] = [];
   const appendedEntries: { customType: string; data: unknown }[] = [];
+  let sendMessageImpl: ((message: unknown, options: unknown) => void) | undefined;
+  const branch: unknown[] = [];
 
   const pi = {
     events: {
@@ -81,16 +84,19 @@ function createHarness() {
       commands.set(name, def);
     },
     sendMessage: (message: unknown, options: unknown) => {
+      if (sendMessageImpl) sendMessageImpl(message, options);
       sentMessages.push({ message, options });
+      const msg = message as { customType?: string; details?: unknown };
+      branch.push({ type: "custom_message", customType: msg.customType, details: msg.details });
     },
     appendEntry: (customType: string, data: unknown) => {
       appendedEntries.push({ customType, data });
+      branch.push({ type: "custom", customType, data });
     },
   } as unknown as ExtensionAPI;
 
   const notify = vi.fn();
   const setWidget = vi.fn();
-  const branch: unknown[] = [];
   let idle = false;
 
   const ctx = {
@@ -143,6 +149,9 @@ function createHarness() {
     branch,
     setIdle: (v: boolean) => {
       idle = v;
+    },
+    setSendMessageImpl: (fn: ((message: unknown, options: unknown) => void) | undefined) => {
+      sendMessageImpl = fn;
     },
     emit,
   };
@@ -333,5 +342,268 @@ console.log(JSON.stringify({}));
       finishedAt: Date.now(),
     });
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+  });
+
+  it("serializes inflightDeliveries.clear() inside deliveryQueue and recovers from failed sendMessage", async () => {
+    const run = makeRun("aaaaaaaaaaaaaaaaaaaa", {
+      background: true,
+      status: "completed",
+      finishedAt: 200,
+    });
+    await writeRun(run);
+    await writeResult({
+      version: 2,
+      runId: run.id,
+      outcome: "completed",
+      assistantText: "bg result",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: "/tmp/s.jsonl",
+      model: run.model,
+      finishedAt: 200,
+    });
+
+    const h = createHarness();
+    await registerExtension(h.pi);
+
+    // First delivery attempt fails in sendMessage; must NOT leave runId stuck in inflightDeliveries.
+    let failOnce = true;
+    h.setSendMessageImpl(() => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient send failure");
+      }
+    });
+    await expect(
+      h.emit("session_start", { type: "session_start", reason: "startup" }),
+    ).rejects.toThrow("transient send failure");
+    expect(h.sentMessages).toHaveLength(0);
+
+    // Retry on turn_end succeeds (not stuck in inflightDeliveries after failed sendMessage).
+    h.setSendMessageImpl(undefined);
+    const retryTurn = await h.emit("turn_end", {
+      type: "turn_end",
+      outcome: "completed",
+      entries: [],
+    });
+    expect(retryTurn).toMatchObject({ continue: true });
+
+    // Now test concurrent delivery + agent_settled on a second run without double delivery.
+    const run2 = makeRun("bbbbbbbbbbbbbbbbbbbb", {
+      background: true,
+      status: "completed",
+      finishedAt: 300,
+    });
+    await writeRun(run2);
+    await writeResult({
+      version: 2,
+      runId: run2.id,
+      outcome: "completed",
+      assistantText: "bg result 2",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: "/tmp/s2.jsonl",
+      model: run2.model,
+      finishedAt: 300,
+    });
+
+    const p1 = h.emit("session_start", { type: "session_start", reason: "resume" });
+    const p2 = h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    await Promise.all([p1, p2]);
+    expect(h.sentMessages).toHaveLength(1);
+    const delivered2 = h.sentMessages.filter((m) =>
+      ((m.message as { details?: { runIds?: string[] } }).details?.runIds ?? []).includes(run2.id),
+    );
+    expect(delivered2).toHaveLength(1);
+
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+  });
+
+  it("delivers all overflow batches without stranding and distinguishes overflowed vs still-running in wait", async () => {
+    const prevCoalesce = process.env.PI_SUBAGENTS_COALESCE_MS;
+    process.env.PI_SUBAGENTS_COALESCE_MS = "10";
+    try {
+      // Create 260 finished runs with long labels so packBatchResults hits DEFAULT_MAX_BYTES and splits batches.
+      const finishedIds: string[] = [];
+      await Promise.all(
+        Array.from({ length: 260 }, async (_, idx) => {
+          const id = idx.toString(16).padStart(20, "0");
+          finishedIds.push(id);
+          const run = makeRun(id, {
+            label: `${"lbl-".repeat(25)}${idx}`,
+            background: true,
+            status: "completed",
+            createdAt: 100 + idx,
+            finishedAt: 200 + idx,
+          });
+          await writeRun(run);
+          await writeResult({
+            version: 2,
+            runId: id,
+            outcome: "completed",
+            assistantText: `ok ${idx}`,
+            stopReason: "stop",
+            reason: null,
+            sessionFile: `/tmp/s-${idx}.jsonl`,
+            model: run.model,
+            finishedAt: 200 + idx,
+          });
+        }),
+      );
+
+      // Also add 1 genuinely running run.
+      const liveId = "ffffffffffffffffffff";
+      await writeRun(
+        makeRun(liveId, {
+          label: "still-going",
+          background: true,
+          status: "running",
+          rex: null,
+        }),
+      );
+
+      const h = createHarness();
+      await registerExtension(h.pi);
+      const controlTool = h.tools.get("subagent_control");
+      expect(controlTool).toBeDefined();
+
+      // subagent_control(wait) with short timeout must distinguish finished-but-overflowed runs
+      // from genuinely still-running runs.
+      const waitReply = await controlTool?.execute(
+        "wait-overflow",
+        { operation: "wait", runIds: [...finishedIds.slice(0, 259), liveId], timeoutSeconds: 1 },
+        undefined,
+        undefined,
+        h.ctx as never,
+      );
+      const waitText = waitReply?.content.map((c) => ("text" in c ? c.text : "")).join("\n") ?? "";
+      expect(waitText).toContain(`Still running: ${liveId}`);
+      expect(waitText).not.toContain(`Still running: ${finishedIds[258]}`);
+      expect(waitText).toMatch(/omitted|overflow/i);
+
+      // Now verify idle delivery schedules overflow batches automatically instead of stranding them.
+      h.branch.length = 0;
+      h.sentMessages.length = 0;
+      h.setIdle(true);
+      await h.emit("session_start", { type: "session_start", reason: "startup" });
+      const deliveredIds = () =>
+        new Set(
+          h.sentMessages.flatMap(
+            (m) => (m.message as { details?: { runIds?: string[] } }).details?.runIds ?? [],
+          ),
+        );
+      const deadline = Date.now() + 2_000;
+      while (deliveredIds().size < 260 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(deliveredIds().size).toBe(260);
+      expect(h.sentMessages.length).toBeGreaterThan(1);
+
+      await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+    } finally {
+      if (prevCoalesce === undefined) delete process.env.PI_SUBAGENTS_COALESCE_MS;
+      else process.env.PI_SUBAGENTS_COALESCE_MS = prevCoalesce;
+    }
+  });
+
+  it("suppresses post-cancel delivery in turn_end and avoids waking idle Pi on /subagents cancel", async () => {
+    const rexScript = join(tmp, "fake-rex-cancel-quiet");
+    const closedFlag = join(tmp, "quiet-closed");
+    await writeFile(
+      rexScript,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "whoami") {
+  console.log(JSON.stringify({ endpoint: "unix:/tmp/fake.sock", session_id: "session:p", window_id: "win:p", block_id: "blk:p" }));
+  process.exit(0);
+}
+if (args[0] === "events") { setInterval(() => {}, 60000); return; }
+if (args[0] === "window" && args[1] === "new") {
+  console.log(JSON.stringify({ window_id: "win:1", block_ids: ["blk:q"] }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "inspect") {
+  console.log(JSON.stringify({ session_id: args[3], block: { block_id: args[4], window_id: "win:1" } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "call") {
+  const closed = fs.existsSync(${JSON.stringify(closedFlag)});
+  console.log(JSON.stringify(closed ? { last_exit: { exit_code: 0 } } : { child: { pid: 999999 } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "close") {
+  fs.writeFileSync(${JSON.stringify(closedFlag)}, "1");
+  process.exit(0);
+}
+console.log(JSON.stringify({}));
+`,
+      { mode: 0o755 },
+    );
+    await chmod(rexScript, 0o755);
+    process.env.PI_SUBAGENTS_REX = rexScript;
+
+    const prevCoalesce = process.env.PI_SUBAGENTS_COALESCE_MS;
+    process.env.PI_SUBAGENTS_COALESCE_MS = "10";
+    try {
+      const h = createHarness();
+      await registerExtension(h.pi);
+      await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+      const subagentTool = h.tools.get("subagent");
+      const controlTool = h.tools.get("subagent_control");
+      const started = await subagentTool?.execute(
+        "c1",
+        { task: "hold", label: "tool-cancel", background: true },
+        undefined,
+        undefined,
+        h.ctx as never,
+      );
+      const runId1 = (started?.details as { runId: string } | undefined)?.runId ?? "";
+
+      const cancelRes = await controlTool?.execute(
+        "c2",
+        { operation: "cancel", runId: runId1 },
+        undefined,
+        undefined,
+        h.ctx as never,
+      );
+      expect((cancelRes?.details as { runIds?: string[] } | undefined)?.runIds).toEqual([runId1]);
+      // Simulate Pi recording the toolResult on the branch.
+      h.branch.push({
+        type: "message",
+        message: { role: "toolResult", toolName: "subagent_control", details: cancelRes?.details },
+      });
+
+      const turnRes = await h.emit("turn_end", {
+        type: "turn_end",
+        outcome: "completed",
+        entries: [],
+      });
+      expect(turnRes).toBeUndefined();
+
+      // Now test user-initiated /subagents cancel while idle: must NOT wake Pi with triggerTurn: true.
+      await rm(closedFlag, { force: true });
+      h.setIdle(true);
+      const started2 = await subagentTool?.execute(
+        "c3",
+        { task: "hold 2", label: "user-cancel", background: true },
+        undefined,
+        undefined,
+        h.ctx as never,
+      );
+      const runId2 = (started2?.details as { runId: string } | undefined)?.runId ?? "";
+      expect(runId2).not.toBe("");
+
+      await h.commands.get("subagents")?.handler("cancel user-cancel", h.ctx);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(h.sentMessages).toHaveLength(0);
+      expect(h.appendedEntries.some((e) => e.customType !== RESULTS_TYPE)).toBe(true);
+
+      await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+    } finally {
+      if (prevCoalesce === undefined) delete process.env.PI_SUBAGENTS_COALESCE_MS;
+      else process.env.PI_SUBAGENTS_COALESCE_MS = prevCoalesce;
+    }
   });
 });

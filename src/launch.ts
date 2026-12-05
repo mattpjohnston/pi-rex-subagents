@@ -47,6 +47,7 @@ import {
 import { createWorktree, findRepoRoot, finishWorktree } from "./worktree.ts";
 
 export const RESULTS_TYPE = "subagent-results";
+export const DISMISSED_TYPE = "subagent-dismissed";
 export const COALESCE_MS = 2_000;
 const INLINE_TASK_MAX_BYTES = 32_768;
 
@@ -72,6 +73,7 @@ export interface BranchNode {
   type: string;
   customType?: string;
   details?: unknown;
+  data?: unknown;
   message?: { role?: string; toolName?: string; details?: unknown };
 }
 
@@ -295,6 +297,9 @@ export function deliveredRunIds(branch: readonly BranchNode[]): Set<string> {
   for (const entry of branch) {
     if (entry.type === "custom_message" && entry.customType === RESULTS_TYPE) {
       addFrom(entry.details);
+    }
+    if (entry.type === "custom" && entry.customType === DISMISSED_TYPE) {
+      addFrom(entry.data);
     }
     if (entry.message?.role === "toolResult" && entry.message.toolName === "subagent_control") {
       addFrom(entry.message.details);

@@ -122,6 +122,7 @@ export function registerCommands(
   pi: ExtensionAPI,
   liveRuns: Map<string, ActiveRun>,
   onUpdate: () => void,
+  onCancel: (active: ActiveRun) => Promise<RunRecord["status"]> = (active) => active.cancel(),
 ): void {
   pi.registerCommand("subagents", {
     description:
@@ -188,7 +189,7 @@ export function registerCommands(
           ctx.ui.notify(`${target.label} is not running (${target.status})`, "warning");
           return;
         }
-        const outcome = await active.cancel();
+        const outcome = await onCancel(active);
         onUpdate();
         const notice = formatCancelOutcome(target, outcome);
         ctx.ui.notify(notice.text, notice.level);
@@ -258,7 +259,7 @@ export function registerCommands(
         } else if (action === "Cancel subagent") {
           const active = liveRuns.get(selected.id);
           if (!active) return;
-          const outcome = await active.cancel();
+          const outcome = await onCancel(active);
           onUpdate();
           const notice = formatCancelOutcome(selected, outcome);
           ctx.ui.notify(notice.text, notice.level);
