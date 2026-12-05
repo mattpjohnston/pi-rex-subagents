@@ -1,13 +1,11 @@
 # Changelog
 
-## [0.1.0] - 2026-11-09
+## [0.1.0] - 2026-12-05
 
-First release.
+First release (KISS architecture built around native Pi and Rex).
 
-- `subagent` runs a task in a fresh Pi session in a Rex tab, foreground or background, with `read`, `inspect`, and `write` access.
-- Machine-wide admission: readers share a checkout, writers get it alone, and active and per-provider ceilings apply across every parent.
-- Background results are coalesced into one parent turn and reconciled after reloads and crashes.
-- `subagent_control` lists, cancels, and messages running children, with acknowledged delivery.
-- Nested children, two levels deep by default.
-- A Rex action that jumps to the oldest waiting child, and a desktop notice when a child waits.
-- Completed children close their tabs after a grace period, never while you are viewing them. Pin a tab (the `subagents_keep` Rex action, `/subagents keep`, or renaming it) to keep it.
+- `subagent` launches fresh, interactive Pi processes in unfocused Rex panes (`tab` by default, or `split` / `float` / `detached`) with `write`, `inspect` (`--exclude-tools edit,write`), and `read` (`--tools read,grep,find,ls --no-mcp`) access modes, depth-1 flat delegation, and `--fork` session continuation (`continueFrom`).
+- Isolated git worktrees (`worktree: true`) under `<repo>.worktrees/<label>-<id>` for parallel writers, with automatic cleanup when clean and `git diff --stat` summaries when uncommitted changes or unmerged commits remain.
+- `subagent_control` (`list`, `wait`, `cancel`) plus `/subagents` picker and subcommands (`go`, `go next`, `cancel`, `worktrees`, `clear`) and `/subagent-takeover` inside child panes.
+- Event-driven background delivery (`turn_end`, `agent_before_settle`, coalesced idle delivery) with a quiet 1-line `subagent-results` renderer and compact tool renderers.
+- Native Rex waiting status (`program_status` + `project_trust` OSC 7501 bridge) and `rex/next_waiting.lua` action to jump and cycle across waiting terminals.
