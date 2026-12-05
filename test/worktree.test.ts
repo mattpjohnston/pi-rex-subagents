@@ -26,6 +26,7 @@ beforeEach(async () => {
   git(repo, ["init", "-q", "-b", "main"]);
   git(repo, ["config", "user.email", "test@example.com"]);
   git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "commit.gpgsign", "false"]);
   await writeFile(join(repo, "sub", "hello.txt"), "initial\n");
   git(repo, ["add", "."]);
   git(repo, ["commit", "-q", "-m", "init"]);
