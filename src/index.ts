@@ -15,6 +15,7 @@ import {
   coalesceDelayMs,
   ConcurrencyGate,
   deliveredRunIds,
+  formatCancelOutcome,
   formatRunResult,
   LaunchInput,
   launchSubagent,
@@ -24,17 +25,20 @@ import {
   type BatchSummary,
 } from "./launch.ts";
 import { registerReporter } from "./reporter.ts";
-import { RexEvents } from "./rex.ts";
+import { observeProcess, RexEvents, screenTail } from "./rex.ts";
 import {
   cleanupOldRuns,
   errorText,
+  isTakenOver,
   isTerminal,
   listRuns,
   readResult,
   readRun,
   writeRun,
+  type ResultFile,
   type RunRecord,
 } from "./store.ts";
+import { finishWorktree } from "./worktree.ts";
 
 const ENTRY = fileURLToPath(import.meta.url);
 const RUNTIME_CHANNEL = "pi-rex-subagents:runtime";
@@ -407,17 +411,61 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     };
   };
 
-  const reattachBackground = async (ctx: ExtensionContext) => {
+  const reconcileRuns = async (ctx: ExtensionContext) => {
     const sessionId = ctx.sessionManager.getSessionId();
     for (const run of await listRuns()) {
-      if (
-        run.parentSessionId !== sessionId ||
-        !run.background ||
-        isTerminal(run.status) ||
-        liveRuns.has(run.id)
-      ) {
+      if (isTerminal(run.status) || liveRuns.has(run.id)) continue;
+
+      if (!run.background) {
+        if (!run.rex) {
+          if (run.parentSessionId !== sessionId) continue;
+          run.status = "failed";
+          run.diagnostic = "Parent exited before launch";
+          run.waiting = null;
+          if (run.worktree) run.worktree = await finishWorktree(run.worktree);
+          run.finishedAt = Date.now();
+          await writeRun(run);
+          continue;
+        }
+        if (await isTakenOver(run.id)) {
+          run.status = "taken_over";
+          run.waiting = null;
+          run.finishedAt = Date.now();
+          await writeRun(run);
+          continue;
+        }
+        const obs = await observeProcess(run.rex);
+        if (obs.process.state !== "exited") continue;
+
+        let result: ResultFile | null = null;
+        let resultError: unknown;
+        try {
+          result = await readResult(run.id);
+        } catch (error) {
+          resultError = error;
+        }
+        run.waiting = null;
+        if (result) {
+          run.sessionFile = result.sessionFile;
+          run.model = result.model;
+          run.status = result.outcome;
+        } else if (resultError) {
+          run.status = "failed";
+          run.diagnostic = `Corrupt result.json: ${errorText(resultError)}`;
+        } else {
+          run.status = "failed";
+          const tail = await screenTail(run.rex);
+          run.diagnostic = tail
+            ? `Exited without writing a result.\nLast terminal lines:\n${tail}`
+            : "Exited without writing a result.";
+        }
+        if (run.worktree) run.worktree = await finishWorktree(run.worktree);
+        run.finishedAt = Date.now();
+        await writeRun(run);
         continue;
       }
+
+      if (run.parentSessionId !== sessionId) continue;
       if (!run.rex) {
         run.status = "failed";
         run.diagnostic = "Parent exited before launch";
@@ -453,7 +501,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context = ctx;
     void cleanupOldRuns().catch(() => undefined);
     if (event.reason === "reload" || event.reason === "resume" || event.reason === "startup") {
-      await reattachBackground(ctx);
+      await reconcileRuns(ctx);
     }
     updateWidget();
     await deliverPending(ctx, ctx.isIdle());
@@ -628,15 +676,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         const outcome = await active.cancel();
         updateWidget();
         return {
-          content: [
-            {
-              type: "text" as const,
-              text:
-                outcome === "taken_over"
-                  ? `Run ${target.id} was taken over by the user and left running.`
-                  : `Cancelled run ${target.id} (${target.label}).`,
-            },
-          ],
+          content: [{ type: "text" as const, text: formatCancelOutcome(target, outcome).text }],
           details: undefined,
         };
       }

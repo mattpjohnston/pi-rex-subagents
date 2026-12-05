@@ -41,6 +41,7 @@ import {
   writeRun,
   type ModelSettings,
   type ResultFile,
+  type RexLocation,
   type RunRecord,
 } from "./store.ts";
 import { createWorktree, findRepoRoot, finishWorktree } from "./worktree.ts";
@@ -212,9 +213,34 @@ export function formatRunResult(run: RunRecord, result?: ResultFile | null): str
     }
   }
   if (run.diagnostic) lines.push(`Diagnostic: ${run.diagnostic}`);
-  if (result?.reason) lines.push(`Reason: ${result.reason}`);
+  if (result?.reason && run.status !== "cancelled") lines.push(`Reason: ${result.reason}`);
   if (result?.assistantText) lines.push("", result.assistantText);
   return cappedText(lines.join("\n"));
+}
+
+export function formatCancelOutcome(
+  run: Pick<RunRecord, "id" | "label">,
+  outcome: RunRecord["status"],
+): { text: string; level: "info" | "warning" } {
+  if (outcome === "cancelled") {
+    return { text: `Cancelled run ${run.id} (${run.label}).`, level: "info" };
+  }
+  if (outcome === "taken_over") {
+    return {
+      text: `Run ${run.id} (${run.label}) was taken over by the user and left running.`,
+      level: "warning",
+    };
+  }
+  if (isTerminal(outcome)) {
+    return {
+      text: `Run ${run.id} (${run.label}) already finished with status ${outcome}.`,
+      level: "info",
+    };
+  }
+  return {
+    text: `Could not confirm cancellation of run ${run.id} (${run.label}); still ${outcome}.`,
+    level: "warning",
+  };
 }
 
 export interface BatchSummary {
@@ -352,6 +378,50 @@ export interface ActiveRun {
   detach: () => void;
 }
 
+function signalProcessGroup(pid: number, sig: NodeJS.Signals): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(-pid, sig);
+    return true;
+  } catch {
+    try {
+      process.kill(pid, sig);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function waitForExit(
+  location: RexLocation,
+  timeoutMs: number,
+  intervalMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if ((await observeProcess(location)).process.state === "exited") return true;
+    await delay(intervalMs);
+  }
+  return (await observeProcess(location)).process.state === "exited";
+}
+
+export async function terminateRexPane(location: RexLocation, keepOpen: boolean): Promise<boolean> {
+  const obs = await observeProcess(location);
+  if (obs.process.state === "live" && obs.process.pid) {
+    if (signalProcessGroup(obs.process.pid, "SIGTERM")) {
+      const exited = await waitForExit(location, 5_000, 200);
+      if (!exited && signalProcessGroup(obs.process.pid, "SIGKILL")) {
+        await waitForExit(location, 2_000, 100);
+      }
+    }
+  }
+  if (!keepOpen && obs.location) {
+    await closeBlock(obs.location).catch(() => undefined);
+  }
+  return (await observeProcess(location)).process.state === "exited";
+}
+
 /**
  * Prepares a run record, creates optional worktree, spawns Pi in Rex, and returns
  * a handle that resolves when the subagent completes, is taken over, or is cancelled.
@@ -472,17 +542,24 @@ export async function launchSubagent(options: {
       keepOpen,
       argv,
     });
+    if (signal?.aborted) throw new Error("Aborted during launch");
     run.status = "running";
     await writeRun(run);
   } catch (error) {
     releaseSlot?.();
     releaseRepo();
     if (run) {
-      if (run.worktree) run.worktree = await finishWorktree(run.worktree);
+      let stopped = true;
+      if (run.rex) {
+        stopped = await terminateRexPane(run.rex, false).catch(() => false);
+      }
+      if (run.worktree && stopped) {
+        run.worktree = await finishWorktree(run.worktree);
+      }
       run.status = signal?.aborted ? "cancelled" : "failed";
       run.diagnostic = errorText(error);
       run.finishedAt = Date.now();
-      await writeRun(run);
+      await writeRun(run).catch(() => undefined);
     } else if (worktree) {
       await finishWorktree(worktree);
     }
@@ -567,7 +644,17 @@ export function attachToRun(options: {
     finished = true;
     cleanup();
     try {
-      const result = forced?.result !== undefined ? forced.result : await readResult(run.id);
+      let result: ResultFile | null = null;
+      let resultError: unknown;
+      if (forced?.result !== undefined) {
+        result = forced.result;
+      } else {
+        try {
+          result = await readResult(run.id);
+        } catch (error) {
+          resultError = error;
+        }
+      }
       const taken = await isTakenOver(run.id);
       run.waiting = null;
 
@@ -583,6 +670,9 @@ export function attachToRun(options: {
       } else if (forced) {
         run.status = forced.status;
         if (forced.diagnostic) run.diagnostic = forced.diagnostic;
+      } else if (resultError) {
+        run.status = "failed";
+        run.diagnostic = `Corrupt result.json: ${errorText(resultError)}`;
       } else if (result) {
         run.status = result.outcome;
       } else {
@@ -620,7 +710,17 @@ export function attachToRun(options: {
           await finalize({ status: "taken_over", result: null });
           return;
         }
-        const result = await readResult(run.id);
+        let result: ResultFile | null = null;
+        try {
+          result = await readResult(run.id);
+        } catch (error) {
+          await finalize({
+            status: "failed",
+            result: null,
+            diagnostic: `Corrupt result.json: ${errorText(error)}`,
+          });
+          return;
+        }
         if (result) {
           if (run.rex) {
             const deadline = Date.now() + 3_000;
@@ -691,47 +791,28 @@ export function attachToRun(options: {
         await finalize({ status: "taken_over", result: null });
         return "taken_over";
       }
+      const existing = await readResult(run.id).catch(() => null);
+      if (existing?.outcome === "completed") {
+        if (run.rex) await waitForExit(run.rex, 3_000, 150);
+        await finalize({ status: existing.outcome, result: existing });
+        return run.status;
+      }
       cancelled = true;
       if (run.rex) {
-        const obs = await observeProcess(run.rex);
-        if (obs.process.state === "live" && obs.process.pid) {
-          let signalled = false;
-          try {
-            process.kill(obs.process.pid, "SIGTERM");
-            signalled = true;
-          } catch {
-            // Process already exited.
-          }
-          if (signalled) {
-            let exited = false;
-            const deadline = Date.now() + 5_000;
-            while (Date.now() < deadline) {
-              if ((await observeProcess(run.rex)).process.state === "exited") {
-                exited = true;
-                break;
-              }
-              await delay(200);
-            }
-            if (!exited) {
-              try {
-                process.kill(obs.process.pid, "SIGKILL");
-              } catch {
-                // Already exited.
-              }
-            }
-          }
-        }
-        if (!run.keepOpen && obs.location) {
-          await closeBlock(obs.location).catch(() => undefined);
-        }
-        const after = await observeProcess(run.rex);
-        if (after.process.state !== "exited") {
+        const stopped = await terminateRexPane(run.rex, run.keepOpen);
+        if (!stopped) {
           // Rex couldn't confirm process exit (e.g. unreachable with keepOpen: true); keep reservation
           // and allow retrying cancel instead of pretending the writer stopped.
           cancelled = false;
           cancelPromise = undefined;
           return run.status;
         }
+      }
+      const raced = await readResult(run.id).catch(() => null);
+      if (raced?.outcome === "completed") {
+        cancelled = false;
+        await finalize({ status: raced.outcome, result: raced });
+        return run.status;
       }
       await finalize({ status: "cancelled", result: null });
       return run.status;

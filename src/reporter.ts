@@ -1,6 +1,12 @@
 import { writeSync } from "node:fs";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  getAgentDir,
+  ProjectTrustStore,
+  SettingsManager,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import {
   isTakenOver,
   markTakenOver,
@@ -11,6 +17,23 @@ import {
 } from "./store.ts";
 
 const TRUST_MSG = Buffer.from("Project trust").toString("base64");
+
+export function shouldPromptForProjectTrust(
+  cwd: string,
+  hasUI: boolean,
+  agentDir = getAgentDir(),
+): boolean {
+  if (!hasUI) return false;
+  try {
+    if (new ProjectTrustStore(agentDir).get(cwd) !== null) return false;
+    const defaultTrust = SettingsManager.create(cwd, agentDir, {
+      projectTrusted: false,
+    }).getDefaultProjectTrust();
+    return defaultTrust === "ask";
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Pi reports every wait to Rex via OSC 7501 except its project-trust prompt.
@@ -89,14 +112,21 @@ function lastAssistant(ctx: ExtensionContext): AssistantMessage | undefined {
   return undefined;
 }
 
-export function registerReporter(pi: ExtensionAPI, run: RunRecord): void {
-  const trust = new TrustStatus((seq) => {
-    try {
-      writeSync(1, seq);
-    } catch {
-      // Display-only; ignore closed stdout.
-    }
-  });
+export function registerReporter(
+  pi: ExtensionAPI,
+  run: RunRecord,
+  writeStatus?: (seq: string) => void,
+): void {
+  const trust = new TrustStatus(
+    writeStatus ??
+      ((seq) => {
+        try {
+          writeSync(1, seq);
+        } catch {
+          // Display-only; ignore closed stdout.
+        }
+      }),
+  );
 
   const currentModel = (ctx: ExtensionContext) => ({
     provider: ctx.model?.provider ?? run.model.provider,
@@ -104,17 +134,16 @@ export function registerReporter(pi: ExtensionAPI, run: RunRecord): void {
     thinking: pi.getThinkingLevel(),
   });
 
-  pi.on("project_trust", () => {
-    trust.prompt();
+  pi.on("project_trust", (event, ctx) => {
+    if (shouldPromptForProjectTrust(event.cwd, ctx.hasUI)) {
+      trust.prompt();
+    }
     return { trusted: "undecided" as const };
-  });
-
-  pi.on("session_start", () => {
-    trust.end();
   });
 
   // Serialize takeover vs settlement/shutdown so takeover can never report claimed right
   // before agent_settled writes result.json and shuts down.
+  let detached = false;
   let gate: Promise<void> = Promise.resolve();
   const serialized = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = gate.then(fn, fn);
@@ -124,6 +153,19 @@ export function registerReporter(pi: ExtensionAPI, run: RunRecord): void {
     );
     return next;
   };
+
+  const detachOnSessionSwitch = async () => {
+    detached = true;
+    delete process.env.PI_SUBAGENTS_RUN_ID;
+    await markTakenOver(run.id).catch(() => undefined);
+  };
+
+  pi.on("session_start", async (event) => {
+    trust.end();
+    if (event.reason === "new" || event.reason === "resume") {
+      await serialized(detachOnSessionSwitch);
+    }
+  });
 
   pi.registerCommand("subagent-takeover", {
     description: "Take ownership of this subagent session so it stops reporting and stays open",
@@ -147,6 +189,7 @@ export function registerReporter(pi: ExtensionAPI, run: RunRecord): void {
   pi.on("agent_settled", async (event, ctx) => {
     await serialized(async () => {
       trust.end();
+      if (detached) return;
       if (await isTakenOver(run.id)) return;
       if (await readResult(run.id)) return;
       const derived = deriveOutcome(lastAssistant(ctx), event.aborted);
@@ -165,7 +208,11 @@ export function registerReporter(pi: ExtensionAPI, run: RunRecord): void {
   pi.on("session_shutdown", async (event, ctx) => {
     await serialized(async () => {
       trust.end();
-      if (event.reason !== "quit") return;
+      if (event.reason === "new" || event.reason === "resume") {
+        await detachOnSessionSwitch();
+        return;
+      }
+      if (detached || event.reason !== "quit") return;
       if (await isTakenOver(run.id)) return;
       if (await readResult(run.id)) return;
       const derived = deriveOutcome(lastAssistant(ctx), false, true);

@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { ActiveRun } from "./launch.ts";
+import { formatCancelOutcome, type ActiveRun } from "./launch.ts";
 import { closeBlock, focusBlock, locateBlock, observeProcess, rexJson } from "./rex.ts";
 import { errorText, isTerminal, listRuns, runPaths, type RunRecord } from "./store.ts";
 import { findRepoRoot, listSubagentWorktrees, removeSubagentWorktree } from "./worktree.ts";
@@ -190,12 +190,8 @@ export function registerCommands(
         }
         const outcome = await active.cancel();
         onUpdate();
-        ctx.ui.notify(
-          outcome === "taken_over"
-            ? `${target.label} was taken over; left running`
-            : `Cancelled ${target.label}`,
-          outcome === "taken_over" ? "warning" : "info",
-        );
+        const notice = formatCancelOutcome(target, outcome);
+        ctx.ui.notify(notice.text, notice.level);
         return;
       }
 
@@ -260,14 +256,12 @@ export function registerCommands(
         if (action === "Jump to Rex pane") {
           await focusRun(selected, ctx);
         } else if (action === "Cancel subagent") {
-          const outcome = await liveRuns.get(selected.id)?.cancel();
+          const active = liveRuns.get(selected.id);
+          if (!active) return;
+          const outcome = await active.cancel();
           onUpdate();
-          ctx.ui.notify(
-            outcome === "taken_over"
-              ? `${selected.label} was taken over; left running`
-              : `Cancelled ${selected.label}`,
-            outcome === "taken_over" ? "warning" : "info",
-          );
+          const notice = formatCancelOutcome(selected, outcome);
+          ctx.ui.notify(notice.text, notice.level);
         } else if (action === "Show run details") {
           const paths = runPaths(selected.id);
           const lines = [

@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,12 +9,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildChildArgv,
   ConcurrencyGate,
+  formatRunResult,
   launchSubagent,
   resolveModelSettings,
   type ActiveRun,
 } from "../src/launch.ts";
 import { openPane, requireLocalRex, RexEvents } from "../src/rex.ts";
-import { markTakenOver, writeResult, type RunRecord } from "../src/store.ts";
+import { markTakenOver, readRun, runPaths, writeResult, type RunRecord } from "../src/store.ts";
 
 let tmp: string;
 let prevEnv: Record<string, string | undefined>;
@@ -545,5 +547,317 @@ console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: nu
       expect(argv[provIdx + 1]).toBe(model.provider);
       expect(argv[modelIdx + 1]).toBe(model.model);
     }
+  });
+
+  it("closes newly opened pane before worktree cleanup if writeRun fails after openPane", async () => {
+    const repo = join(tmp, "repo-post-open");
+    await mkdir(repo);
+    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
+    execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
+    execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
+    await writeFile(join(repo, "a.txt"), "hi\n");
+    execFileSync("git", ["-C", repo, "add", "."]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
+
+    const log = join(tmp, "rex-post-open.log");
+    const runsDir = join(tmp, "state", "runs");
+    const rexScript = join(tmp, "fake-rex-post-open");
+    await writeFile(
+      rexScript,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args[0] === "whoami") {
+  console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: "session:p", window_id: "win:p", block_id: "block:p" }));
+  process.exit(0);
+}
+if (args[0] === "window" && args[1] === "new") {
+  const runEnv = args.find((a) => a.startsWith("PI_SUBAGENTS_RUN_ID="));
+  const runId = runEnv.split("=")[1];
+  // Force the subsequent writeRun(run) rename(temp, run.json) to fail with EISDIR.
+  const runJson = path.join(${JSON.stringify(runsDir)}, runId, "run.json");
+  fs.unlinkSync(runJson);
+  fs.mkdirSync(path.join(runJson, "trap"), { recursive: true });
+  console.log(JSON.stringify({ window_id: "win:1", block_ids: ["blk:tab"] }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "inspect") {
+  console.log(JSON.stringify({ session_id: args[3], block: { block_id: args[4], window_id: "win:1" } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "call") {
+  const closed = fs.existsSync(${JSON.stringify(join(tmp, "post-open-closed"))});
+  console.log(JSON.stringify(closed ? { last_exit: { exit_code: 0 } } : { child: { pid: 999999 } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "close") {
+  const wtRoot = ${JSON.stringify(join(tmp, "repo-post-open.worktrees"))};
+  const wtStillThere = fs.existsSync(wtRoot) && fs.readdirSync(wtRoot).length > 0;
+  fs.writeFileSync(${JSON.stringify(join(tmp, "post-open-closed"))}, wtStillThere ? "wt-intact" : "wt-gone");
+  process.exit(0);
+}
+console.log(JSON.stringify({}));
+`,
+      { mode: 0o755 },
+    );
+    await chmod(rexScript, 0o755);
+    process.env.PI_SUBAGENTS_REX = rexScript;
+
+    try {
+      await expect(
+        launchSubagent({
+          input: { task: "edit", label: "fail-write", worktree: true, background: true },
+          ctx: fakeCtx(repo),
+          entry: "/ext/index.ts",
+          events,
+          gate: new ConcurrencyGate(),
+          liveRuns: new Map(),
+          reservedRepos: new Map(),
+        }),
+      ).rejects.toThrow();
+
+      // block close must have happened while the worktree was still present, and worktree must be cleaned up afterward.
+      expect(await readFile(join(tmp, "post-open-closed"), "utf8")).toBe("wt-intact");
+      const wtRoot = join(tmp, "repo-post-open.worktrees");
+      expect(
+        existsSync(wtRoot) ? execFileSync("ls", [wtRoot], { encoding: "utf8" }).trim() : "",
+      ).toBe("");
+    } finally {
+      // Restore permissions so afterEach cleanup can remove tmp.
+      if (existsSync(runsDir)) {
+        for (const entry of await (await import("node:fs/promises")).readdir(runsDir)) {
+          await chmod(join(runsDir, entry), 0o700).catch(() => undefined);
+        }
+      }
+    }
+  });
+
+  it("cancels newly opened pane if background launch signal aborts during openPane", async () => {
+    const log = join(tmp, "rex-bg-abort.log");
+    const marker = join(tmp, "open-started");
+    const rexScript = join(tmp, "fake-rex-bg-abort");
+    await writeFile(
+      rexScript,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args[0] === "whoami") {
+  console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: "session:p", window_id: "win:p", block_id: "block:p" }));
+  process.exit(0);
+}
+if (args[0] === "window" && args[1] === "new") {
+  fs.writeFileSync(${JSON.stringify(marker)}, "1");
+  setTimeout(() => {
+    console.log(JSON.stringify({ window_id: "win:1", block_ids: ["blk:bg-abort"] }));
+    process.exit(0);
+  }, 120);
+  return;
+}
+if (args[0] === "block" && args[1] === "inspect") {
+  console.log(JSON.stringify({ session_id: args[3], block: { block_id: args[4], window_id: "win:1" } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "call") {
+  const closed = fs.existsSync(${JSON.stringify(join(tmp, "bg-abort-closed"))});
+  console.log(JSON.stringify(closed ? { last_exit: { exit_code: 0 } } : { child: { pid: 999999 } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "close") {
+  fs.writeFileSync(${JSON.stringify(join(tmp, "bg-abort-closed"))}, "1");
+  process.exit(0);
+}
+console.log(JSON.stringify({}));
+`,
+      { mode: 0o755 },
+    );
+    await chmod(rexScript, 0o755);
+    process.env.PI_SUBAGENTS_REX = rexScript;
+
+    const ac = new AbortController();
+    const launchPromise = launchSubagent({
+      input: { task: "bg task", label: "bg-abort", background: true },
+      ctx: fakeCtx(tmp),
+      entry: "/ext/index.ts",
+      events,
+      gate: new ConcurrencyGate(),
+      liveRuns: new Map(),
+      reservedRepos: new Map(),
+      signal: ac.signal,
+    });
+
+    while (!existsSync(marker)) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    ac.abort();
+
+    await expect(launchPromise).rejects.toThrow(/Abort/i);
+    const calls = await readFile(log, "utf8");
+    expect(calls).toContain('"block","close"');
+  });
+
+  it("signals the entire process group and waits for SIGKILL reap even when keepOpen is true", async () => {
+    const grandchildPidFile = join(tmp, "grandchild.pid");
+    // Spawn a detached parent that ignores SIGTERM and spawns a grandchild in the same process group.
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const { spawn } = require("node:child_process");
+         const fs = require("node:fs");
+         process.on("SIGTERM", () => {});
+         const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });
+         fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
+         setInterval(() => {}, 60000);`,
+      ],
+      { detached: true, stdio: "ignore" },
+    );
+    const childPid = child.pid;
+    expect(childPid).toBeTypeOf("number");
+    while (!existsSync(grandchildPidFile)) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const grandchildPid = Number(await readFile(grandchildPidFile, "utf8"));
+
+    try {
+      const log = join(tmp, "rex-pgroup.log");
+      const rexScript = join(tmp, "fake-rex-pgroup");
+      await writeFile(
+        rexScript,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args[0] === "whoami") {
+  console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: "session:p", window_id: "win:p", block_id: "block:p" }));
+  process.exit(0);
+}
+if (args[0] === "events") { setInterval(() => {}, 60000); return; }
+if (args[0] === "window" && args[1] === "new") {
+  console.log(JSON.stringify({ window_id: "win:1", block_ids: ["blk:pg"] }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "inspect") {
+  console.log(JSON.stringify({ session_id: args[3], block: { block_id: args[4], window_id: "win:1" } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "call") {
+  let alive = false;
+  try {
+    process.kill(${childPid}, 0);
+    alive = true;
+  } catch {}
+  console.log(JSON.stringify(alive ? { child: { pid: ${childPid} } } : { last_exit: { exit_code: 137 } }));
+  process.exit(0);
+}
+console.log(JSON.stringify({}));
+`,
+        { mode: 0o755 },
+      );
+      await chmod(rexScript, 0o755);
+      process.env.PI_SUBAGENTS_REX = rexScript;
+      await mkdir(join(tmp, "state"), { recursive: true });
+      await writeFile(join(tmp, "state", "config.json"), JSON.stringify({ keepOpen: true }));
+
+      const handle = await launchSubagent({
+        input: { task: "hold", label: "pgroup", background: true },
+        ctx: fakeCtx(tmp),
+        entry: "/ext/index.ts",
+        events,
+        gate: new ConcurrencyGate(),
+        liveRuns: new Map(),
+        reservedRepos: new Map(),
+      });
+
+      const status = await handle.cancel();
+      expect(status).toBe("cancelled");
+      await handle.done;
+
+      // Both parent and grandchild must be terminated.
+      expect(() => process.kill(childPid ?? -1, 0)).toThrow();
+      expect(() => process.kill(grandchildPid, 0)).toThrow();
+    } finally {
+      try {
+        if (childPid) process.kill(-childPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      try {
+        process.kill(grandchildPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  }, 15_000);
+
+  it("preserves completed result.json when racing cancel and suppresses quit reason on cancelled runs", async () => {
+    const log = join(tmp, "rex-race.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+
+    const handle = await launchSubagent({
+      input: { task: "work", label: "racer", background: true },
+      ctx: fakeCtx(tmp),
+      entry: "/ext/index.ts",
+      events,
+      gate: new ConcurrencyGate(),
+      liveRuns: new Map(),
+      reservedRepos: new Map(),
+    });
+    await writeResult({
+      version: 2,
+      runId: handle.run.id,
+      outcome: "completed",
+      assistantText: "Finished right before cancel",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: "/tmp/s.jsonl",
+      model: handle.run.model,
+      finishedAt: Date.now(),
+    });
+
+    const outcomeStatus = await handle.cancel();
+    expect(outcomeStatus).toBe("completed");
+    const outcome = await handle.done;
+    expect(outcome.run.status).toBe("completed");
+    expect(outcome.result?.assistantText).toBe("Finished right before cancel");
+
+    const formatted = formatRunResult(
+      { ...handle.run, status: "cancelled" },
+      {
+        version: 2,
+        runId: handle.run.id,
+        outcome: "failed",
+        assistantText: "",
+        stopReason: null,
+        reason: "Child quit before settlement",
+        sessionFile: "/tmp/s.jsonl",
+        model: handle.run.model,
+        finishedAt: Date.now(),
+      },
+    );
+    expect(formatted).not.toContain("Reason: Child quit before settlement");
+  });
+
+  it("fails cleanly with diagnostic when result.json is corrupt", async () => {
+    const log = join(tmp, "rex-corrupt.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+
+    const handle = await launchSubagent({
+      input: { task: "corrupt", label: "bad-json", background: true },
+      ctx: fakeCtx(tmp),
+      entry: "/ext/index.ts",
+      events,
+      gate: new ConcurrencyGate(),
+      liveRuns: new Map(),
+      reservedRepos: new Map(),
+    });
+
+    await writeFile(runPaths(handle.run.id).result, "{corrupt json");
+    const outcome = await handle.done;
+    expect(outcome.run.status).toBe("failed");
+    expect(outcome.run.diagnostic).toContain("Corrupt result.json");
+    expect((await readRun(handle.run.id)).status).toBe("failed");
   });
 });
