@@ -601,7 +601,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     name: "subagent",
     label: "Subagent",
     description:
-      "Delegate a task to a fresh interactive Pi session in an unfocused Rex tab (closes automatically when done). Multiple foreground calls in one turn run in parallel — prefer the default foreground mode whenever you need the results for your reply. Use background: true only when the user wants to keep chatting while a long task runs. access is write (default, full tools), inspect (full tools including bash/MCP except edit and write; runs in parallel freely), or read (read, grep, find, ls only, no MCP). Use worktree: true for parallel writers in the same git repository. Default placement is tab; only set placement (split, float, detached) when the user explicitly asks for that layout. Returns Rex session/block IDs so you can also inspect or arrange panes with the rex CLI.",
+      "Delegate a task to a fresh interactive Pi session in an unfocused Rex tab (closes automatically when done). Multiple foreground calls in one turn run in parallel — prefer the default foreground mode whenever you need the results for your reply. Use background: true only when the user wants to keep chatting while a long task runs. access is write (default, full tools), inspect (full tools including bash/MCP except edit and write; runs in parallel freely), or read (read, grep, find, ls only, no MCP). Use worktree: true for parallel writers in the same git repository (checks out HEAD without parent's uncommitted edits); continueFrom resumes in a kept worktree when available. Default placement is tab; only set placement (split, float, detached) when the user explicitly asks for that layout. Returns Rex session/block IDs so you can also inspect or arrange panes with the rex CLI.",
     parameters: LaunchInput,
     renderCall: renderSubagentCall,
     renderResult: renderSubagentResult,
@@ -641,8 +641,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           ? ` (Rex session=${handle.run.rex.sessionId} block=${handle.run.rex.blockId})`
           : "";
         const wtInfo = handle.run.worktree
-          ? ` in worktree ${handle.run.worktree.path} (${handle.run.worktree.branch})`
-          : "";
+          ? ` in worktree ${handle.run.worktree.path} (${handle.run.worktree.branch})${handle.run.worktree.cwdNote ? ` [${handle.run.worktree.cwdNote}]` : ""}`
+          : handle.run.continuedWorktree
+            ? ` in kept worktree ${handle.run.continuedWorktree.path} (${handle.run.continuedWorktree.branch})`
+            : "";
         return {
           content: [
             {

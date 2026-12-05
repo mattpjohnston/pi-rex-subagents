@@ -112,6 +112,40 @@ describe("worktree", () => {
     const kept = await finishWorktree(worktree);
     expect(kept.removedAt).toBeUndefined();
     expect(kept.keptReason).toContain(worktree.branch);
+    expect(kept.diffStat).toContain("hello.txt");
     expect(git(repo, ["branch", "--list", worktree.branch])).toContain(worktree.branch);
+  });
+
+  it("reports detached HEAD + commit SHA instead of unchanged subagent branch when detached HEAD has new commits", async () => {
+    const { worktree } = await createWorktree(repo, repo, "detach-commit", "8888888899999999");
+    git(worktree.path, ["checkout", "-q", "--detach", worktree.base]);
+    await writeFile(join(worktree.path, "sub", "hello.txt"), "detached commit\n");
+    git(worktree.path, ["add", "."]);
+    git(worktree.path, ["commit", "-q", "-m", "commit on detached HEAD"]);
+    const detachedSha = git(worktree.path, ["rev-parse", "HEAD"]);
+
+    const kept = await finishWorktree(worktree);
+    expect(kept.removedAt).toBeUndefined();
+    expect(kept.branch).not.toBe(worktree.branch);
+    expect(kept.branch).toContain(detachedSha.slice(0, 8));
+    expect(kept.keptReason).toMatch(/detached HEAD/i);
+    expect(kept.keptReason).toContain(detachedSha.slice(0, 8));
+    expect(kept.diffStat).toContain("hello.txt");
+  });
+
+  it("errors clearly on unborn repos and falls back to worktree root for untracked cwd subdirectories", async () => {
+    const unborn = join(root, "unborn");
+    await mkdir(unborn);
+    git(unborn, ["init", "-q", "-b", "main"]);
+    await expect(createWorktree(unborn, unborn, "unborn-wt", "99999999aaaaaaaa")).rejects.toThrow(
+      /commit|unborn/i,
+    );
+
+    const untrackedSub = join(repo, "untracked-dir", "nested");
+    await mkdir(untrackedSub, { recursive: true });
+    const created = await createWorktree(repo, untrackedSub, "untracked-cwd", "aaaaaaaabbbbbbbb");
+    expect(created.cwd).toBe(created.worktree.path);
+    expect(existsSync(created.cwd)).toBe(true);
+    expect(created.worktree.cwdNote).toContain("untracked-dir/nested");
   });
 });

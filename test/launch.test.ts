@@ -15,7 +15,14 @@ import {
   type ActiveRun,
 } from "../src/launch.ts";
 import { openPane, requireLocalRex, RexEvents } from "../src/rex.ts";
-import { markTakenOver, readRun, runPaths, writeResult, type RunRecord } from "../src/store.ts";
+import {
+  markTakenOver,
+  readRun,
+  runPaths,
+  writeResult,
+  writeRun,
+  type RunRecord,
+} from "../src/store.ts";
 
 let tmp: string;
 let prevEnv: Record<string, string | undefined>;
@@ -859,5 +866,117 @@ console.log(JSON.stringify({}));
     expect(outcome.run.status).toBe("failed");
     expect(outcome.run.diagnostic).toContain("Corrupt result.json");
     expect((await readRun(handle.run.id)).status).toBe("failed");
+  });
+
+  it("validates continueFrom sessionFile before spawning Rex and reuses/surfaces kept worktree", async () => {
+    const repo = join(tmp, "repo-cont");
+    await mkdir(repo);
+    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
+    execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
+    execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
+    await writeFile(join(repo, "a.txt"), "hi\n");
+    execFileSync("git", ["-C", repo, "add", "."]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
+
+    const log = join(tmp, "rex-cont.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "complete");
+
+    // 1) Missing sessionFile on disk must reject BEFORE spawning Rex.
+    const missingId = "1234567890abcdef1234";
+    await writeRun({
+      version: 2,
+      id: missingId,
+      label: "missing-sess",
+      parentSessionId: "parent-sess-1",
+      cwd: repo,
+      repoRoot: repo,
+      access: "write",
+      background: false,
+      placement: "tab",
+      keepOpen: false,
+      model: { provider: "anthropic", model: "claude-sonnet-4-5", thinking: "low" },
+      continueFrom: null,
+      rex: null,
+      status: "completed",
+      waiting: null,
+      sessionFile: join(tmp, "deleted-session.jsonl"),
+      diagnostic: null,
+      createdAt: 10,
+      finishedAt: 20,
+    });
+    await expect(
+      launchSubagent({
+        input: { task: "follow up", continueFrom: missingId },
+        ctx: fakeCtx(repo),
+        entry: "/ext/index.ts",
+        events,
+        gate: new ConcurrencyGate(),
+        liveRuns: new Map(),
+        reservedRepos: new Map(),
+      }),
+    ).rejects.toThrow(/session/i);
+    const logAfterMissing = existsSync(log) ? await readFile(log, "utf8") : "";
+    expect(logAfterMissing).not.toContain('"window","new"');
+
+    // 2) Continuing from a kept worktree run defaults cwd to that kept worktree and surfaces it.
+    const wtPath = join(tmp, "repo-cont.worktrees", "prev-wt");
+    execFileSync("git", ["-C", repo, "worktree", "add", "-q", "-b", "subagent/prev-wt", wtPath]);
+    const sessionFile = join(tmp, "prev-session.jsonl");
+    await writeFile(sessionFile, "{}\n");
+    const wtRunId = "abcdef1234567890abcd";
+    await writeRun({
+      version: 2,
+      id: wtRunId,
+      label: "prev-wt",
+      parentSessionId: "parent-sess-1",
+      cwd: wtPath,
+      repoRoot: wtPath,
+      access: "write",
+      background: false,
+      placement: "tab",
+      keepOpen: false,
+      model: { provider: "anthropic", model: "claude-sonnet-4-5", thinking: "low" },
+      continueFrom: null,
+      worktree: {
+        path: wtPath,
+        branch: "subagent/prev-wt",
+        base: "HEAD",
+        repository: repo,
+        keptReason: "unmerged commits on branch",
+      },
+      rex: null,
+      status: "completed",
+      waiting: null,
+      sessionFile,
+      diagnostic: null,
+      createdAt: 10,
+      finishedAt: 20,
+    });
+
+    const contHandle = await launchSubagent({
+      input: { task: "continue in wt", continueFrom: wtRunId, background: true },
+      ctx: fakeCtx(repo),
+      entry: "/ext/index.ts",
+      events,
+      gate: new ConcurrencyGate(),
+      liveRuns: new Map(),
+      reservedRepos: new Map(),
+    });
+    expect(contHandle.run.cwd).toBe(wtPath);
+    await writeResult({
+      version: 2,
+      runId: contHandle.run.id,
+      outcome: "completed",
+      assistantText: "continued ok",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: "/tmp/s2.jsonl",
+      model: contHandle.run.model,
+      finishedAt: Date.now(),
+    });
+    const contOutcome = await contHandle.done;
+    const formatted = formatRunResult(contOutcome.run, contOutcome.result);
+    expect(formatted).toContain(wtPath);
+    expect(formatted).toContain("subagent/prev-wt");
   });
 });

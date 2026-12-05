@@ -213,6 +213,11 @@ export function formatRunResult(run: RunRecord, result?: ResultFile | null): str
       );
       if (wt.diffStat) lines.push(`Diff stat:\n${wt.diffStat}`);
     }
+    if (wt.cwdNote) lines.push(`Note: ${wt.cwdNote}`);
+  } else if (run.continuedWorktree) {
+    lines.push(
+      `Continued worktree: ${run.continuedWorktree.path} (branch ${run.continuedWorktree.branch})`,
+    );
   }
   if (run.diagnostic) lines.push(`Diagnostic: ${run.diagnostic}`);
   if (result?.reason && run.status !== "cancelled") lines.push(`Reason: ${result.reason}`);
@@ -453,18 +458,33 @@ export async function launchSubagent(options: {
     ? { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? "off" }
     : undefined;
   const model = resolveModelSettings(parentModel, input, (p, id) => ctx.modelRegistry.find(p, id));
-  const requestedCwd = await resolveWorkingDir(ctx.cwd, input.cwd);
-  const baseRepo = await findRepoRoot(requestedCwd);
+  let requestedCwd = await resolveWorkingDir(ctx.cwd, input.cwd);
+  let baseRepo = await findRepoRoot(requestedCwd);
   const runAccess = input.access ?? "write";
 
   let continueSessionFile: string | undefined;
+  let continuedWorktree: RunRecord["continuedWorktree"];
   if (input.continueFrom) {
     const prev = await readRun(input.continueFrom);
     if (!isTerminal(prev.status)) throw new Error(`Run ${prev.id} is still running`);
     const prevResult = await readResult(prev.id);
     const sessionFile = prevResult?.sessionFile ?? prev.sessionFile;
     if (!sessionFile) throw new Error(`Run ${prev.id} has no saved session to continue from`);
+    try {
+      await access(sessionFile, constants.R_OK);
+      if (!(await stat(sessionFile)).isFile()) throw new Error("Not a file");
+    } catch {
+      throw new Error(`Session file for run ${prev.id} does not exist on disk: ${sessionFile}`);
+    }
     continueSessionFile = sessionFile;
+    if (prev.worktree && prev.worktree.removedAt === undefined && !input.cwd && !input.worktree) {
+      const wtStat = await stat(prev.worktree.path).catch(() => null);
+      if (wtStat?.isDirectory()) {
+        requestedCwd = await realpath(prev.worktree.path);
+        baseRepo = await findRepoRoot(requestedCwd);
+        continuedWorktree = { path: prev.worktree.path, branch: prev.worktree.branch };
+      }
+    }
   }
 
   const id = randomBytes(10).toString("hex");
@@ -523,6 +543,7 @@ export async function launchSubagent(options: {
       keepOpen,
       model,
       continueFrom: input.continueFrom ?? null,
+      ...(continuedWorktree ? { continuedWorktree } : {}),
       ...(worktree ? { worktree } : {}),
       rex: null,
       status: "queued",

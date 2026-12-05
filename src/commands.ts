@@ -44,14 +44,24 @@ async function handleWorktrees(
     ctx.ui.notify("No subagent worktrees for this repository", "info");
     return;
   }
-  const livePaths = new Set(
-    [
-      ...(await listRuns())
-        .filter((r) => !isTerminal(r.status) || r.status === "taken_over")
-        .map((r) => r.worktree?.path),
-      ...[...liveRuns.values()].map((entry) => entry.run.worktree?.path),
-    ].filter(Boolean),
-  );
+  const wtPaths = new Set(worktrees.map((w) => w.path));
+  const livePaths = new Set<string>();
+  for (const entry of liveRuns.values()) {
+    if (entry.run.worktree?.path && wtPaths.has(entry.run.worktree.path)) {
+      livePaths.add(entry.run.worktree.path);
+    }
+  }
+  for (const run of await listRuns()) {
+    const wtPath = run.worktree?.path;
+    if (!wtPath || !wtPaths.has(wtPath) || livePaths.has(wtPath)) continue;
+    if (isTerminal(run.status) && run.status !== "taken_over") continue;
+    if (run.rex) {
+      const obs = await observeProcess(run.rex);
+      if (obs.process.state !== "exited") livePaths.add(wtPath);
+    } else if (!isTerminal(run.status)) {
+      livePaths.add(wtPath);
+    }
+  }
   if (!ctx.hasUI) {
     ctx.ui.notify(
       worktrees

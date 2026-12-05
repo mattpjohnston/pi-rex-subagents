@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import registerExtension from "../src/index.ts";
 import { RESULTS_TYPE } from "../src/launch.ts";
 import { readRun, writeResult, writeRun, type RunRecord } from "../src/store.ts";
+import { createWorktree } from "../src/worktree.ts";
 
 let tmp: string;
 let prevEnv: Record<string, string | undefined>;
@@ -605,5 +607,72 @@ console.log(JSON.stringify({}));
       if (prevCoalesce === undefined) delete process.env.PI_SUBAGENTS_COALESCE_MS;
       else process.env.PI_SUBAGENTS_COALESCE_MS = prevCoalesce;
     }
+  });
+
+  it("/subagents worktrees checks live Rex processes instead of treating exited taken_over runs as running", async () => {
+    const repo = join(tmp, "repo-wt-cmd");
+    await mkdir(repo);
+    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
+    execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
+    execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
+    await writeFile(join(repo, "a.txt"), "hi\n");
+    execFileSync("git", ["-C", repo, "add", "."]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
+
+    const deadWt = await createWorktree(repo, repo, "exited-wt", "11111111111111110001");
+    const liveWt = await createWorktree(repo, repo, "live-wt", "22222222222222220002");
+
+    const rexScript = join(tmp, "fake-rex-wt-cmd");
+    await writeFile(
+      rexScript,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "block" && args[1] === "inspect") {
+  console.log(JSON.stringify({ session_id: args[3], block: { block_id: args[4], window_id: "win:1" } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "call") {
+  const blockId = args[5];
+  console.log(JSON.stringify(blockId === "blk:live" ? { child: { pid: 999999 } } : { last_exit: { exit_code: 0 } }));
+  process.exit(0);
+}
+console.log(JSON.stringify({}));
+`,
+      { mode: 0o755 },
+    );
+    await chmod(rexScript, 0o755);
+    process.env.PI_SUBAGENTS_REX = rexScript;
+
+    await writeRun(
+      makeRun("11111111111111110001", {
+        label: "exited-wt",
+        cwd: deadWt.cwd,
+        repoRoot: deadWt.worktree.path,
+        worktree: deadWt.worktree,
+        rex: { sessionId: "session:p", windowId: "win:1", blockId: "blk:dead" },
+        status: "taken_over",
+        finishedAt: 200,
+      }),
+    );
+    await writeRun(
+      makeRun("22222222222222220002", {
+        label: "live-wt",
+        cwd: liveWt.cwd,
+        repoRoot: liveWt.worktree.path,
+        worktree: liveWt.worktree,
+        rex: { sessionId: "session:p", windowId: "win:1", blockId: "blk:live" },
+        status: "taken_over",
+        finishedAt: 200,
+      }),
+    );
+
+    const h = createHarness();
+    await registerExtension(h.pi);
+    const cmdCtx = { ...h.ctx, cwd: repo, hasUI: false } as unknown as ExtensionContext;
+    await h.commands.get("subagents")?.handler("worktrees", cmdCtx);
+
+    const notice = String(h.notify.mock.calls[0]?.[0] ?? "");
+    expect(notice).toContain(`${deadWt.worktree.branch} (clean)`);
+    expect(notice).toContain(`${liveWt.worktree.branch} (running)`);
   });
 });
