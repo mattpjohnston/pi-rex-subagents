@@ -47,6 +47,7 @@ describe("worktree", () => {
   it("creates worktree preserving subdirectory and removes it when untouched", async () => {
     const created = await createWorktree(repo, join(repo, "sub"), "Fix Login!", "abcdef1234567890");
     expect(created.worktree.branch).toBe("subagent/fix-login-abcdef12");
+    expect(created.worktree.path).toBe(join(root, "app.worktrees", "fix-login-abcdef12"));
     expect(created.cwd).toBe(join(created.worktree.path, "sub"));
     expect(existsSync(join(created.cwd, "hello.txt"))).toBe(true);
 
