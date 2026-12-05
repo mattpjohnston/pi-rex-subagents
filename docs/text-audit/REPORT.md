@@ -152,7 +152,7 @@ The same command on this branch's source, which does not change those behaviours
 
 ## Conditions
 
-Each condition is a root commit with no parent. Its history does not contain this directory, the probes, or the other instruction files. The code matches this branch. `README.md` and `CHANGELOG.md` match this branch on all three. `package.json` still lists `docs/design.md` under `files` on B and C, where that file is absent.
+A and C are root commits. B's tip is an empty commit on its root snapshot: the first CI run failed one placement assertion that passed on A, C, and this branch, and the retry passed. None of the three histories contains this directory, the probes, or the other instruction files. The code matches this branch. `README.md` and `CHANGELOG.md` match this branch on all three. `package.json` still lists `docs/design.md` under `files` on B and C, where that file is absent.
 
 Condition A restores `AGENTS.md` and `docs/design.md` from the default branch.
 
@@ -181,7 +181,7 @@ These commits were created after the prune rule above was already on this branch
 | Branch            | SHA                                      |
 | ----------------- | ---------------------------------------- |
 | text-audit/cond-A | 547fc07864e1f353cb6813f3ed124339a235f50d |
-| text-audit/cond-B | 9cb572fcff3532023229ca89f032efe732891216 |
+| text-audit/cond-B | cdb17027fa87dad50fb44399dadb3d9fc65ccab1 |
 | text-audit/cond-C | 62558f463ca36828db99acf98119b4d2c1f5a593 |
 
 The non-markdown diff between each pair is empty. The command is `git diff <left> <right> -- . ':!**/*.md' ':!.cursor/**' ':!AGENTS.md' ':!CLAUDE.md'`. It printed nothing for A against B, A against C, and B against C.
@@ -203,3 +203,4 @@ The non-markdown diff between each pair is empty. The command is `git diff <left
 | 2026-12-05T14:20:00Z | conditions | Branched A, B, and C from `171744e` rather than from the tip that contains this directory.                                                                                                                            | A branch from the tip would keep the probes in `git log`. The code diff from `171744e` to the tip is only this directory. Pairwise diffs of the three tips, excluding markdown and the instruction files, were empty.        | `46e8b96`, `c6a7ef6`, `fdd3987`                                             | diffs empty                |
 | 2026-12-05T14:30:26Z | review     | Corrected the check.sh and idle-polling inventory sentences, stated that the README can explain a flat result, and widened the lua denylist. The probe now calls the subagent tool and records 0 when a launch fails. | The check.sh cell still described the old "before every commit" wording. The idle sentence matches the timer cleanup, and the README still says it. A launch error used to abort the probe.                                  | three runs on this tree and one on `d90419a`, each mean 4.5, exit 0         | mean 4.5, spread 0         |
 | 2026-12-05T14:32:15Z | conditions | Replaced A, B, and C with root commits.                                                                                                                                                                               | The first tips still had the prune commits in `git log`, so a checkout could open the other instruction files and the commit messages that name this report. Each new tip is one commit and does not contain this directory. | `547fc07`, `9cb572f`, `62558f4`                                             | diffs empty                |
+| 2026-12-05T14:35:41Z | conditions | Recorded B at `cdb1702`, an empty commit on `9cb572f`.                                                                                                                                                                | The first B run failed `launches tab, split, float, and detached panes` in the PATH-stripped vitest. The same assertion passed on A, C, and this branch. The empty commit reran CI on an unchanged tree.                     | run 47531331428 passed                                                      | B CI green                 |
