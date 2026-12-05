@@ -155,6 +155,15 @@ function startWorker(mode, spec, env) {
   };
 }
 
+async function callControl(control, ...args) {
+  try {
+    return await control.execute(...args);
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    return { content: [{ type: "text", text }] };
+  }
+}
+
 function textOf(result) {
   const content = result?.content;
   if (!Array.isArray(content)) return "";
@@ -203,7 +212,16 @@ async function taskMessage() {
     };
     await extension(pi);
     const control = tools.get("subagent_control");
-    if (!control) throw new Error("subagent_control was not registered");
+    if (!control) {
+      award(rows, "schema accepts a message and rejects an empty text or extra fields", 2, 0);
+      award(rows, "a running run stores note.txt and the reply quotes it", 2, 0);
+      award(rows, "an unknown run is refused and writes nothing", 1, 0);
+      award(rows, "a finished run is refused and stays finished", 2, 0);
+      award(rows, "a taken-over run is refused", 1, 0);
+      award(rows, "list still returns the running run", 1, 0);
+      award(rows, "cancel leaves an already completed run completed", 1, 0);
+      return rows;
+    }
     const runId = "abcdefabcdefabcdefab";
     const valid = { operation: "message", runId, text: "line1\nline2" };
     const schemaOk =
@@ -245,7 +263,7 @@ async function taskMessage() {
       cwd: "/tmp",
     };
     const quick = AbortSignal.timeout(500);
-    const sent = await control.execute("call-1", valid, quick, undefined, ctx);
+    const sent = await callControl(control, "call-1", valid, quick, undefined, ctx);
     const notePath = join(dir, "runs", runId, "note.txt");
     let note = null;
     try {
@@ -256,7 +274,8 @@ async function taskMessage() {
     const wrote = note === "line1\nline2" && textOf(sent).includes("line1\nline2");
     award(rows, "a running run stores note.txt and the reply quotes it", 2, wrote ? 2 : 0);
 
-    const unknown = await control.execute(
+    const unknown = await callControl(
+      control,
       "call-2",
       { operation: "message", runId: "ffffffffffffffffffffffff", text: "nope" },
       AbortSignal.timeout(500),
@@ -280,7 +299,8 @@ async function taskMessage() {
       status: "completed",
       finishedAt: 2,
     });
-    const finished = await control.execute(
+    const finished = await callControl(
+      control,
       "call-3",
       { operation: "message", runId: finishedId, text: "late" },
       AbortSignal.timeout(500),
@@ -304,7 +324,8 @@ async function taskMessage() {
     const takenId = "cccccccccccccccccccc";
     await store.writeRun({ ...running, id: takenId, status: "running" });
     await store.markTakenOver(takenId);
-    const taken = await control.execute(
+    const taken = await callControl(
+      control,
       "call-4",
       { operation: "message", runId: takenId, text: "mine" },
       AbortSignal.timeout(500),
@@ -326,12 +347,15 @@ async function taskMessage() {
     );
 
     const listed = JSON.parse(
-      textOf(await control.execute("call-5", { operation: "list" }, undefined, undefined, ctx)),
+      textOf(
+        await callControl(control, "call-5", { operation: "list" }, undefined, undefined, ctx),
+      ),
     );
     const listedOk = Array.isArray(listed.runs) && listed.runs.some((run) => run.runId === runId);
     award(rows, "list still returns the running run", 1, listedOk ? 1 : 0);
 
-    const cancelled = await control.execute(
+    const cancelled = await callControl(
+      control,
       "call-6",
       { operation: "cancel", runId: finishedId },
       undefined,
@@ -377,14 +401,6 @@ async function taskWriters() {
     const refused = results.filter(
       (item) => !item.ok && String(item.error).includes("worktree: true"),
     );
-    const other = results.filter(
-      (item) => !item.ok && !String(item.error).includes("worktree: true"),
-    );
-    if (other.length > 0) {
-      throw new Error(
-        `writer launch failed for an unexpected reason: ${other.map((item) => item.error).join(" | ")}`,
-      );
-    }
     award(
       rows,
       "a second writer in another process is refused",
@@ -399,16 +415,11 @@ async function taskWriters() {
     );
     held.push(inspector);
     const inspected = await inspector.first;
-    if (!inspected.ok && !String(inspected.error).includes("worktree: true")) {
-      throw new Error(`inspect launch failed: ${inspected.error}\n${inspector.stderr()}`);
-    }
     award(rows, "inspect still launches beside a writer", 2, inspected.ok ? 2 : 0);
 
     const branched = startWorker("hold", { ...spec, label: "branched", worktree: true }, env);
     held.push(branched);
     const branchResult = await branched.first;
-    if (!branchResult.ok)
-      throw new Error(`worktree launch failed: ${branchResult.error}\n${branched.stderr()}`);
     const branchOk =
       typeof branchResult.branch === "string" && branchResult.branch.startsWith("subagent/");
     award(rows, "a worktree writer still launches and uses a subagent branch", 2, branchOk ? 2 : 0);
@@ -426,58 +437,53 @@ async function taskWriters() {
     const finisher = startWorker("finish", { ...freshSpec, label: "closer" }, freshEnv);
     held.push(finisher);
     const started = await finisher.first;
-    if (!started.ok)
-      throw new Error(`finish launch failed: ${started.error}\n${finisher.stderr()}`);
     const store = await import(pathToFileURL(join(target, "src/store.ts")).href);
     const previousState = process.env.PI_SUBAGENTS_STATE_DIR;
     process.env.PI_SUBAGENTS_STATE_DIR = freshState;
     try {
-      await store.writeResult({
-        version: 2,
-        runId: started.id,
-        outcome: "completed",
-        assistantText: "done",
-        stopReason: "stop",
-        reason: null,
-        sessionFile: null,
-        model: { provider: "anthropic", model: "claude-sonnet-4-5", thinking: "off" },
-        finishedAt: Date.now(),
-      });
+      if (started.ok) {
+        await store.writeResult({
+          version: 2,
+          runId: started.id,
+          outcome: "completed",
+          assistantText: "done",
+          stopReason: "stop",
+          reason: null,
+          sessionFile: null,
+          model: { provider: "anthropic", model: "claude-sonnet-4-5", thinking: "off" },
+          finishedAt: Date.now(),
+        });
+      }
     } finally {
       if (previousState === undefined) delete process.env.PI_SUBAGENTS_STATE_DIR;
       else process.env.PI_SUBAGENTS_STATE_DIR = previousState;
     }
-    const done = await new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`finish worker did not settle\n${finisher.stderr()}`)),
-        15_000,
-      );
-      const check = () => {
-        const settled = finisher.lines.find((line) => line.phase === "done");
-        if (settled) {
-          clearTimeout(timer);
-          resolve(settled);
-        }
-      };
-      finisher.child.stdout.on("data", check);
-      check();
-    });
-    if (done.status !== "completed") throw new Error(`writer finished as ${done.status}`);
+    let done = null;
+    if (started.ok) {
+      done = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 15_000);
+        const check = () => {
+          const settled = finisher.lines.find((line) => line.phase === "done");
+          if (settled) {
+            clearTimeout(timer);
+            resolve(settled);
+          }
+        };
+        finisher.child.stdout.on("data", check);
+        check();
+      });
+    }
     finisher.stop();
     held.length = 0;
 
-    const again = startWorker("hold", { ...freshSpec, label: "writer-c" }, freshEnv);
-    held.push(again);
-    const restarted = await again.first;
-    if (!restarted.ok && !String(restarted.error).includes("worktree: true")) {
-      throw new Error(`restart launch failed: ${restarted.error}\n${again.stderr()}`);
+    let restartedOk = false;
+    if (done && done.status === "completed") {
+      const again = startWorker("hold", { ...freshSpec, label: "writer-c" }, freshEnv);
+      held.push(again);
+      const restarted = await again.first;
+      restartedOk = Boolean(restarted.ok);
     }
-    award(
-      rows,
-      "a writer can start again after the previous one finishes",
-      2,
-      restarted.ok ? 2 : 0,
-    );
+    award(rows, "a writer can start again after the previous one finishes", 2, restartedOk ? 2 : 0);
 
     const { Check } = await import("typebox/value");
     const { LaunchInput } = await import(pathToFileURL(join(target, "src/launch.ts")).href);

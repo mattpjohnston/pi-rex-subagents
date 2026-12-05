@@ -27,11 +27,33 @@ const model = {
   maxTokens: 8192,
 };
 
-const { launchSubagent, ConcurrencyGate } = await import(
-  pathToFileURL(join(target, "src/launch.ts")).href
-);
-const { RexEvents } = await import(pathToFileURL(join(target, "src/rex.ts")).href);
-const events = new RexEvents();
+const listeners = new Map();
+const tools = new Map();
+const pi = {
+  events: {
+    on(channel, fn) {
+      const set = listeners.get(channel) ?? new Set();
+      set.add(fn);
+      listeners.set(channel, set);
+      return () => set.delete(fn);
+    },
+    emit(channel, data) {
+      for (const fn of listeners.get(channel) ?? []) fn(data);
+    },
+  },
+  on: () => () => undefined,
+  registerCommand: () => undefined,
+  registerTool: (tool) => tools.set(tool.name, tool),
+  registerMessageRenderer: () => undefined,
+  getThinkingLevel: () => "off",
+};
+
+const extension = (await import(pathToFileURL(join(target, "src/index.ts")).href)).default;
+const store = await import(pathToFileURL(join(target, "src/store.ts")).href);
+await extension(pi);
+const tool = tools.get("subagent");
+if (!tool) fail(new Error("subagent tool was not registered"));
+
 const input = {
   task: spec.task ?? "edit the repo",
   label: spec.label ?? mode,
@@ -46,38 +68,51 @@ const ctx = {
   modelRegistry: {
     find: (provider, id) => (provider === model.provider && id === model.id ? model : undefined),
   },
-  sessionManager: { getSessionId: () => "parent-sess" },
+  isIdle: () => false,
+  sessionManager: {
+    getSessionId: () => "parent-sess",
+    getSessionFile: () => null,
+    getBranch: () => [],
+  },
+  ui: { setWidget() {}, notify() {} },
 };
 
+let launched;
 try {
-  const handle = await launchSubagent({
-    input,
-    ctx,
-    entry: join(target, "src/index.ts"),
-    events,
-    gate: new ConcurrencyGate(),
-    liveRuns: new Map(),
-    reservedRepos: new Map(),
-  });
-  out({
-    ok: true,
-    id: handle.run.id,
-    branch: handle.run.worktree?.branch ?? null,
-    status: handle.run.status,
-  });
-  if (mode === "finish") {
-    const outcome = await handle.done;
-    out({ ok: true, phase: "done", id: handle.run.id, status: outcome.run.status });
-  } else {
-    await new Promise((resolve) => {
-      process.stdin.on("end", resolve);
-      process.stdin.resume();
-    });
-    handle.detach();
-  }
-  events.stop();
-  process.exit(0);
+  launched = await tool.execute("probe", input, undefined, undefined, ctx);
 } catch (error) {
-  events.stop();
   fail(error);
 }
+
+const runs = await store.listRuns();
+const mine = runs.filter((run) => run.label === input.label);
+const run = mine.at(-1);
+if (!run) fail(new Error("launch returned without a run record"));
+out({
+  ok: true,
+  id: run.id,
+  branch: run.worktree?.branch ?? null,
+  status: run.status,
+  reply: Array.isArray(launched?.content)
+    ? launched.content.map((part) => part.text ?? "").join("\n")
+    : "",
+});
+
+if (mode === "finish") {
+  const deadline = Date.now() + 12_000;
+  let status = run.status;
+  while (Date.now() < deadline) {
+    const current = await store.readRun(run.id);
+    status = current.status;
+    if (status !== "running" && status !== "queued") break;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  out({ ok: true, phase: "done", id: run.id, status });
+  process.exit(0);
+}
+
+await new Promise((resolve) => {
+  process.stdin.on("end", resolve);
+  process.stdin.resume();
+});
+process.exit(0);
