@@ -240,35 +240,68 @@ export async function openPane(options: {
   }
 }
 
+export async function listAllBlockLocations(): Promise<Map<string, RexLocation> | null> {
+  try {
+    const listed = await rexJson(["ls", "--json"]);
+    if (!Array.isArray(listed.sessions)) return new Map();
+    const blocks = new Map<string, RexLocation>();
+    for (const entry of listed.sessions) {
+      const sessionId = asObject(entry).session_id;
+      if (typeof sessionId !== "string") continue;
+      const reply = await rexJson([
+        "api",
+        "call",
+        "session.list_blocks",
+        JSON.stringify({ session_id: sessionId }),
+      ]);
+      if (!Array.isArray(reply.blocks)) continue;
+      for (const rawBlock of reply.blocks) {
+        const block = asObject(rawBlock);
+        if (typeof block.block_id !== "string") continue;
+        const windowId = typeof block.window_id === "string" ? block.window_id : null;
+        blocks.set(block.block_id, { sessionId, windowId, blockId: block.block_id });
+      }
+    }
+    return blocks;
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectProcessAt(location: RexLocation): Promise<ProcessStatus> {
+  try {
+    const reply = await rexCommand([
+      "block",
+      "call",
+      "-s",
+      location.sessionId,
+      "-b",
+      location.blockId,
+      "process",
+    ]);
+    if (reply.code !== 0) return { state: "unknown" };
+    const data = asObject(JSON.parse(reply.stdout));
+    if (data.last_exit && typeof data.last_exit === "object") {
+      const code = asObject(data.last_exit).exit_code;
+      return { state: "exited", code: typeof code === "number" ? code : null };
+    }
+    if (data.child && typeof data.child === "object") {
+      const pid = asObject(data.child).pid;
+      if (typeof pid === "number") return { state: "live", pid };
+    }
+    return { state: "unknown" };
+  } catch {
+    return { state: "unknown" };
+  }
+}
+
 export async function observeProcess(
   location: RexLocation,
 ): Promise<{ location: RexLocation | null; process: ProcessStatus }> {
   try {
     const current = await locateBlock(location.blockId, location.sessionId);
     if (!current) return { location: null, process: { state: "exited", code: null } };
-    const reply = await rexCommand([
-      "block",
-      "call",
-      "-s",
-      current.sessionId,
-      "-b",
-      current.blockId,
-      "process",
-    ]);
-    if (reply.code !== 0) return { location: current, process: { state: "unknown" } };
-    const data = asObject(JSON.parse(reply.stdout));
-    if (data.last_exit && typeof data.last_exit === "object") {
-      const code = asObject(data.last_exit).exit_code;
-      return {
-        location: current,
-        process: { state: "exited", code: typeof code === "number" ? code : null },
-      };
-    }
-    if (data.child && typeof data.child === "object") {
-      const pid = asObject(data.child).pid;
-      if (typeof pid === "number") return { location: current, process: { state: "live", pid } };
-    }
-    return { location: current, process: { state: "unknown" } };
+    return { location: current, process: await inspectProcessAt(current) };
   } catch {
     return { location, process: { state: "unknown" } };
   }

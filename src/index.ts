@@ -22,8 +22,10 @@ import {
   launchSubagent,
   packBatchResults,
   RESULTS_TYPE,
+  sanitizeLabel,
   type ActiveRun,
   type BatchSummary,
+  type LaunchStageInfo,
 } from "./launch.ts";
 import { registerReporter } from "./reporter.ts";
 import { observeProcess, RexEvents, screenTail } from "./rex.ts";
@@ -225,10 +227,19 @@ export const renderSubagentCall: NonNullable<
 > = (args, theme) => {
   const tags: string[] = [];
   if (args?.access && args.access !== "write") tags.push(args.access);
-  else if (args?.worktree) tags.push("worktree");
+  if (args?.worktree) tags.push("worktree");
   if (args?.background) tags.push("bg");
   if (args?.placement && args.placement !== "tab") tags.push(args.placement);
-  const label = args?.label?.trim() || "subagent";
+  if (args?.model?.trim()) {
+    const m = args.model.trim();
+    const p = args.provider?.trim();
+    tags.push(p && !m.startsWith(`${p}/`) ? `${p}/${m}` : m);
+  } else if (args?.provider?.trim()) {
+    tags.push(args.provider.trim());
+  }
+  if (args?.thinking) tags.push(`thinking:${args.thinking}`);
+  if (args?.continueFrom?.trim()) tags.push(`continue:${args.continueFrom.trim().slice(0, 8)}`);
+  const label = sanitizeLabel(args?.label, "subagent");
   const badgePlain = tags.length ? ` [${tags.join(" · ")}]` : "";
   const firstLine = (args?.task ?? "").trim().split("\n")[0]?.trim() ?? "";
 
@@ -267,36 +278,130 @@ export const renderSubagentResult: NonNullable<
       return wrapPlain(rawText, inner).map((line) => `  ${theme.fg("toolOutput", line)}`);
     }
 
-    if (details?.background) {
+    if (!details) {
+      const errLines = wrapPlain(rawText.trim() || "Tool call failed", inner).slice(0, 3);
+      return [
+        `  ${theme.fg("error", "✗")} ${theme.fg("muted", "error")}`,
+        ...errLines.map((line) => `  ${theme.fg("error", line)}`),
+      ];
+    }
+
+    if (details.background) {
       const wt = details.worktreeBranch ? ` · ${details.worktreeBranch}` : "";
       return [theme.fg("muted", `  ${clipPlain(`↳ running in background${wt}`, inner)}`)];
     }
 
-    const ok = details?.status === "completed";
-    const icon = ok ? "✓" : details?.status === "taken_over" ? "↗" : "✗";
+    const ok = details.status === "completed";
+    const icon = ok ? "✓" : details.status === "taken_over" ? "↗" : "✗";
     const color: Parameters<Theme["fg"]>[0] = ok
       ? "success"
-      : details?.status === "taken_over"
+      : details.status === "taken_over"
         ? "warning"
         : "error";
-    const dur = formatDuration(details?.elapsedMs);
+    const dur = formatDuration(details.elapsedMs);
     const meta = clipPlain(
-      [details?.status ?? "done", dur].filter(Boolean).join(" · "),
+      [details.status ?? "done", dur].filter(Boolean).join(" · "),
       Math.max(1, inner - 2),
     );
     const lines = [`  ${theme.fg(color, icon)} ${theme.fg("muted", meta)}`];
-    if (details?.worktreeBranch) {
+    if (details.worktreeBranch) {
       const note = details.worktreeKept ? ` (${details.worktreeKept})` : " (cleaned up)";
       lines.push(
         theme.fg("dim", `  ${clipPlain(`branch: ${details.worktreeBranch}${note}`, inner)}`),
       );
     }
-    if (details?.preview) {
+    if (details.preview) {
       for (const line of wrapPlain(details.preview, inner).slice(0, 3)) {
         lines.push(`  ${theme.fg("toolOutput", line)}`);
       }
     }
     return lines;
+  });
+};
+
+export interface ControlToolDetails {
+  operation?: "list" | "wait" | "cancel";
+  runIds?: string[];
+  runs?: { runId: string; label: string; status: RunRecord["status"] }[];
+  outcome?: RunRecord["status"];
+  label?: string;
+  overflowed?: string[];
+  stillRunning?: string[];
+}
+
+export const renderControlCall: NonNullable<
+  ToolDefinition<typeof ControlInput, ControlToolDetails>["renderCall"]
+> = (args, theme) => {
+  const op = args?.operation ?? "list";
+  let target = "";
+  if (op === "cancel" && args?.runId) target = ` ${args.runId.slice(0, 8)}`;
+  else if (op === "wait") {
+    const count = args?.runIds?.length ?? (args?.runId ? 1 : 0);
+    target =
+      count === 1 && (args?.runIds?.[0] || args?.runId)
+        ? ` ${(args.runIds?.[0] ?? args.runId ?? "").slice(0, 8)}`
+        : count > 1
+          ? ` ${count} runs`
+          : "";
+  }
+  return makeTextComponent((width) => [
+    clipPlain(`${theme.fg("toolTitle", theme.bold("subagent_control"))} ${op}${target}`, width),
+  ]);
+};
+
+export const renderControlResult: NonNullable<
+  ToolDefinition<typeof ControlInput, ControlToolDetails>["renderResult"]
+> = (result, options, theme) => {
+  const details = result.details;
+  const rawText = result.content
+    .filter((part) => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
+
+  return makeTextComponent((width) => {
+    const inner = Math.max(1, width - 2);
+    if (options.isPartial) {
+      return [theme.fg("muted", `  ${clipPlain(`▸ ${rawText.trim() || "working…"}`, inner)}`)];
+    }
+    if (options.expanded) {
+      return wrapPlain(rawText, inner).map((line) => `  ${theme.fg("toolOutput", line)}`);
+    }
+    if (!details) {
+      const errLines = wrapPlain(rawText.trim() || "Tool call failed", inner).slice(0, 3);
+      return [
+        `  ${theme.fg("error", "✗")} ${theme.fg("muted", "error")}`,
+        ...errLines.map((line) => `  ${theme.fg("error", line)}`),
+      ];
+    }
+    if (details.operation === "list" && details.runs) {
+      const list = details.runs;
+      if (list.length === 0) return [`  ${theme.fg("muted", "0 runs")}`];
+      const summary = list
+        .map((r) => `${sanitizeLabel(r.label, r.runId)} (${r.status})`)
+        .join(", ");
+      return [
+        `  ${theme.fg("success", "✓")} ${theme.fg("muted", clipPlain(`${list.length} runs: ${summary}`, Math.max(1, inner - 2)))}`,
+      ];
+    }
+    if (details.operation === "cancel") {
+      const ok = details.outcome === "cancelled";
+      const taken = details.outcome === "taken_over";
+      const icon = ok ? "✓" : taken ? "↗" : "✗";
+      const color: Parameters<Theme["fg"]>[0] = ok ? "success" : taken ? "warning" : "error";
+      const summary = rawText.trim().split("\n")[0] ?? details.outcome ?? "done";
+      return [
+        `  ${theme.fg(color, icon)} ${theme.fg("muted", clipPlain(summary, Math.max(1, inner - 2)))}`,
+      ];
+    }
+    const returned = details.runIds?.length ?? 0;
+    const overflowCount = details.overflowed?.length ?? 0;
+    const runningCount = details.stillRunning?.length ?? 0;
+    const parts = [`${returned} returned`];
+    if (overflowCount > 0) parts.push(`${overflowCount} omitted`);
+    if (runningCount > 0) parts.push(`${runningCount} running`);
+    return [
+      `  ${theme.fg("success", "✓")} ${theme.fg("muted", clipPlain(parts.join(" · "), Math.max(1, inner - 2)))}`,
+    ];
   });
 };
 
@@ -316,6 +421,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const events = new RexEvents();
   const gate = new ConcurrencyGate();
   const liveRuns = new Map<string, ActiveRun>();
+  const pendingRuns = new Map<string, LaunchStageInfo>();
   const reservedRepos = new Map<string, { id: string; label: string }>();
   const inflightDeliveries = new Set<string>();
   const suppressedDeliveries = new Set<string>();
@@ -325,16 +431,22 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
   const updateWidget = () => {
     if (!context) return;
-    const active = [...liveRuns.values()]
-      .map((entry) => entry.run)
-      .sort(
-        (a, b) =>
-          Number(Boolean(b.waiting)) - Number(Boolean(a.waiting)) || a.createdAt - b.createdAt,
-      );
-    context.ui.setWidget(
-      "subagents",
-      active.length ? active.slice(0, 15).map(statusLine) : undefined,
-    );
+    const lines = [
+      ...[...liveRuns.values()].map((entry) => ({
+        waiting: Boolean(entry.run.waiting),
+        createdAt: entry.run.createdAt,
+        line: statusLine(entry.run),
+      })),
+      ...[...pendingRuns.values()].map((info) => ({
+        waiting: false,
+        createdAt: info.createdAt,
+        line: `${sanitizeLabel(info.label, info.id)} [${info.worktree ? "worktree" : info.access}] ${info.stage}`,
+      })),
+    ]
+      .sort((a, b) => Number(b.waiting) - Number(a.waiting) || a.createdAt - b.createdAt)
+      .slice(0, 15)
+      .map((entry) => entry.line);
+    context.ui.setWidget("subagents", lines.length ? lines : undefined);
   };
 
   const notifyWaiting = (run: RunRecord) => {
@@ -595,7 +707,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     return outcome;
   };
 
-  registerCommands(pi, liveRuns, updateWidget, cancelRunByUser);
+  registerCommands(pi, liveRuns, updateWidget, cancelRunByUser, () =>
+    context?.sessionManager.getSessionId(),
+  );
 
   pi.registerTool({
     name: "subagent",
@@ -607,24 +721,46 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     renderResult: renderSubagentResult,
     async execute(_id, input, signal, onUpdate, ctx) {
       context = ctx;
-      const handle = await launchSubagent({
-        input,
-        ctx,
-        entry: ENTRY,
-        events,
-        gate,
-        liveRuns,
-        reservedRepos,
-        signal,
-        onChange: (run) => {
+      let pendingId: string | undefined;
+      let handle: ActiveRun;
+      try {
+        handle = await launchSubagent({
+          input,
+          ctx,
+          entry: ENTRY,
+          events,
+          gate,
+          liveRuns,
+          reservedRepos,
+          signal,
+          onStage: (info) => {
+            pendingId = info.id;
+            pendingRuns.set(info.id, info);
+            updateWidget();
+            onUpdate?.({
+              content: [{ type: "text", text: info.stage }],
+              details: { runId: info.id, label: info.label, status: "queued" },
+            });
+          },
+          onChange: (run) => {
+            if (pendingId) {
+              pendingRuns.delete(pendingId);
+              pendingId = undefined;
+            }
+            updateWidget();
+            onUpdate?.({
+              content: [{ type: "text", text: statusLine(run) }],
+              details: { runId: run.id, label: run.label, status: run.status },
+            });
+          },
+          onWaiting: notifyWaiting,
+        });
+      } finally {
+        if (pendingId) {
+          pendingRuns.delete(pendingId);
           updateWidget();
-          onUpdate?.({
-            content: [{ type: "text", text: statusLine(run) }],
-            details: { runId: run.id, label: run.label, status: run.status },
-          });
-        },
-        onWaiting: notifyWaiting,
-      });
+        }
+      }
 
       const mode: SubagentToolDetails["mode"] = handle.run.worktree
         ? "worktree"
@@ -688,6 +824,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     description:
       "Inspect or manage this session's subagents: list (shows status, worktree, and Rex IDs), wait (blocks until named runs finish or timeoutSeconds elapses), or cancel (stops a running subagent unless taken over by the user).",
     parameters: ControlInput,
+    renderCall: renderControlCall,
+    renderResult: renderControlResult,
     async execute(_id, input, signal, _onUpdate, ctx) {
       const sessionId = ctx.sessionManager.getSessionId();
       const owned = (await listRuns()).filter((r) => r.parentSessionId === sessionId);
@@ -707,7 +845,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         }));
         return {
           content: [{ type: "text" as const, text: JSON.stringify({ runs: summary }, null, 2) }],
-          details: undefined,
+          details: {
+            operation: "list" as const,
+            runs: summary.map((r) => ({ runId: r.runId, label: r.label, status: r.status })),
+          },
         };
       }
 
@@ -716,7 +857,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         if (!target) {
           return {
             content: [{ type: "text" as const, text: "cancel refused: unknown runId" }],
-            details: undefined,
+            details: { operation: "cancel" as const },
           };
         }
         const active = liveRuns.get(target.id);
@@ -725,7 +866,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
             content: [
               { type: "text" as const, text: `Run ${target.id} is already ${target.status}` },
             ],
-            details: undefined,
+            details: {
+              operation: "cancel" as const,
+              outcome: target.status,
+              label: target.label,
+            },
           };
         }
         suppressedDeliveries.add(target.id);
@@ -735,7 +880,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         if (!dismissed) suppressedDeliveries.delete(target.id);
         return {
           content: [{ type: "text" as const, text: formatCancelOutcome(target, outcome).text }],
-          details: dismissed ? { runIds: [target.id] } : undefined,
+          details: {
+            operation: "cancel" as const,
+            outcome,
+            label: target.label,
+            ...(dismissed ? { runIds: [target.id] } : {}),
+          },
         };
       }
 
@@ -750,7 +900,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
               text: `wait refused: invalid runIds${unknown.length ? ` (${unknown.join(", ")})` : ""}`,
             },
           ],
-          details: { runIds: [] },
+          details: { operation: "wait" as const, runIds: [] },
         };
       }
 
@@ -770,7 +920,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           } catch (error) {
             return {
               content: [{ type: "text" as const, text: `wait error: ${errorText(error)}` }],
-              details: { runIds: [...doneItems.keys()] },
+              details: { operation: "wait" as const, runIds: [...doneItems.keys()] },
             };
           }
         }
@@ -800,7 +950,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         content: [
           { type: "text" as const, text: (packed.content || "No runs finished yet.") + suffix },
         ],
-        details: { runIds: packed.runIds },
+        details: {
+          operation: "wait" as const,
+          runIds: packed.runIds,
+          ...(overflowed.length > 0 ? { overflowed } : {}),
+          ...(stillRunning.length > 0 ? { stillRunning } : {}),
+        },
       };
     },
   });

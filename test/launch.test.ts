@@ -979,4 +979,61 @@ console.log(JSON.stringify({}));
     expect(formatted).toContain(wtPath);
     expect(formatted).toContain("subagent/prev-wt");
   });
+
+  it("sanitizes multiline labels and reports creating worktree / queued stages", async () => {
+    const repo = join(tmp, "repo-stages");
+    await mkdir(repo);
+    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
+    execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
+    execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
+    await writeFile(join(repo, "a.txt"), "hi\n");
+    execFileSync("git", ["-C", repo, "add", "."]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
+
+    const log = join(tmp, "rex-stages.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+    await mkdir(join(tmp, "state"), { recursive: true });
+    await writeFile(join(tmp, "state", "config.json"), JSON.stringify({ maxConcurrent: 1 }));
+
+    const gate = new ConcurrencyGate();
+    const liveRuns = new Map<string, ActiveRun>();
+    const reservedRepos = new Map<string, { id: string; label: string }>();
+
+    const first = await launchSubagent({
+      input: { task: "hold 1", label: "first\nline\ttwo", background: true },
+      ctx: fakeCtx(tmp),
+      entry: "/ext/index.ts",
+      events,
+      gate,
+      liveRuns,
+      reservedRepos,
+    });
+    expect(first.run.label).toBe("first line two");
+
+    const stages: string[] = [];
+    const secondPromise = launchSubagent({
+      input: { task: "hold 2", label: "wt-queued", worktree: true, background: true },
+      ctx: fakeCtx(repo),
+      entry: "/ext/index.ts",
+      events,
+      gate,
+      liveRuns,
+      reservedRepos,
+      onStage: (info) => stages.push(info.stage),
+    });
+
+    while (!stages.includes("queued…")) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(stages[0]).toBe("creating worktree…");
+    expect(stages).toContain("queued…");
+
+    // Release slot so second completes launch, then cancel both cleanly.
+    const closedFile = join(tmp, "closed-hold.txt");
+    await writeFile(closedFile, "1");
+    await first.cancel();
+    const second = await secondPromise;
+    await second.cancel();
+    await Promise.all([first.done, second.done]);
+  });
 });

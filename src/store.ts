@@ -3,7 +3,7 @@ import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 
 import { dirname, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TSchema } from "typebox";
-import { Check } from "typebox/value";
+import { Check, Errors } from "typebox/value";
 
 const strict = { additionalProperties: false };
 const nonEmpty = Type.String({ minLength: 1 });
@@ -161,8 +161,23 @@ export function errorText(error: unknown): string {
 }
 
 export function parse<T extends TSchema>(schema: T, value: unknown): Static<T> {
-  if (!Check(schema, value)) throw new Error("Invalid subagent data");
-  return value;
+  if (Check(schema, value)) return value;
+  const issues: string[] = [];
+  for (const err of Errors(schema, value)) {
+    if (err.keyword === "boolean" && err.schemaPath.endsWith("/additionalProperties")) continue;
+    const path = err.instancePath || "/";
+    const extra =
+      err.keyword === "additionalProperties" &&
+      "additionalProperties" in err.params &&
+      Array.isArray(err.params.additionalProperties)
+        ? `: ${err.params.additionalProperties.join(", ")}`
+        : "";
+    issues.push(`${path} ${err.message}${extra}`);
+    if (issues.length >= 5) break;
+  }
+  throw new Error(
+    issues.length > 0 ? `Invalid subagent data (${issues.join("; ")})` : "Invalid subagent data",
+  );
 }
 
 export function stateDir(): string {

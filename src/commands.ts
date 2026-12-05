@@ -1,14 +1,22 @@
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { formatCancelOutcome, type ActiveRun } from "./launch.ts";
-import { closeBlock, focusBlock, locateBlock, observeProcess, rexJson } from "./rex.ts";
+import { formatCancelOutcome, sanitizeLabel, type ActiveRun } from "./launch.ts";
+import {
+  closeBlock,
+  focusBlock,
+  inspectProcessAt,
+  listAllBlockLocations,
+  locateBlock,
+  observeProcess,
+  rexJson,
+} from "./rex.ts";
 import { errorText, isTerminal, listRuns, runPaths, type RunRecord } from "./store.ts";
 import { findRepoRoot, listSubagentWorktrees, removeSubagentWorktree } from "./worktree.ts";
 
 export function statusLine(run: RunRecord): string {
   const mode = run.worktree ? "worktree" : run.access;
   const detail = run.waiting ? `waiting (${run.waiting.title})` : run.status;
-  return `${run.label} [${mode}] ${detail}`;
+  return `${sanitizeLabel(run.label, run.id)} [${mode}] ${detail}`;
 }
 
 /** Resolves exact ID → unique active label → unique any label → unique ID prefix. */
@@ -128,16 +136,74 @@ async function focusRun(run: RunRecord, ctx: ExtensionContext): Promise<void> {
   ctx.ui.notify(`Focused ${run.label}`, "info");
 }
 
+function mergeSessionRuns(
+  diskRuns: readonly RunRecord[],
+  liveRuns: ReadonlyMap<string, ActiveRun>,
+  sessionId?: string,
+): RunRecord[] {
+  const merged = new Map<string, RunRecord>();
+  for (const run of diskRuns) {
+    if (!sessionId || run.parentSessionId === sessionId) merged.set(run.id, run);
+  }
+  for (const entry of liveRuns.values()) {
+    if (!sessionId || entry.run.parentSessionId === sessionId) merged.set(entry.run.id, entry.run);
+  }
+  return [...merged.values()];
+}
+
 export function registerCommands(
   pi: ExtensionAPI,
   liveRuns: Map<string, ActiveRun>,
   onUpdate: () => void,
   onCancel: (active: ActiveRun) => Promise<RunRecord["status"]> = (active) => active.cancel(),
+  getSessionId: () => string | undefined = () => undefined,
 ): void {
   pi.registerCommand("subagents", {
     description:
       "Manage subagents: /subagents [go <label|id|next> | cancel <label|id> | worktrees | clear]",
-    getArgumentCompletions: (prefix) => {
+    getArgumentCompletions: async (prefix) => {
+      if (prefix.startsWith("go ")) {
+        const query = prefix.slice(3).toLowerCase();
+        const sessionId = getSessionId();
+        const runs = mergeSessionRuns(await listRuns(), liveRuns, sessionId).filter((r) =>
+          Boolean(r.rex),
+        );
+        const labelCounts = new Map<string, number>();
+        for (const r of runs) {
+          const clean = sanitizeLabel(r.label, r.id);
+          labelCounts.set(clean, (labelCounts.get(clean) ?? 0) + 1);
+        }
+        const items = [
+          { value: "go next", label: "next — jump to oldest waiting terminal" },
+          ...runs.map((r) => {
+            const clean = sanitizeLabel(r.label, r.id);
+            const target = (labelCounts.get(clean) ?? 0) === 1 ? clean : r.id;
+            return { value: `go ${target}`, label: `${clean} (${r.status})` };
+          }),
+        ];
+        return items.filter((item) => item.value.slice(3).toLowerCase().startsWith(query));
+      }
+
+      if (prefix.startsWith("cancel ")) {
+        const query = prefix.slice(7).toLowerCase();
+        const sessionId = getSessionId();
+        const active = [...liveRuns.values()]
+          .map((entry) => entry.run)
+          .filter((r) => !sessionId || r.parentSessionId === sessionId);
+        const labelCounts = new Map<string, number>();
+        for (const r of active) {
+          const clean = sanitizeLabel(r.label, r.id);
+          labelCounts.set(clean, (labelCounts.get(clean) ?? 0) + 1);
+        }
+        return active
+          .map((r) => {
+            const clean = sanitizeLabel(r.label, r.id);
+            const target = (labelCounts.get(clean) ?? 0) === 1 ? clean : r.id;
+            return { value: `cancel ${target}`, label: `${clean} (${r.status})` };
+          })
+          .filter((item) => item.value.slice(7).toLowerCase().startsWith(query));
+      }
+
       const subcommands = ["go next", "go ", "cancel ", "worktrees", "clear"];
       return subcommands
         .filter((cmd) => cmd.startsWith(prefix))
@@ -146,7 +212,7 @@ export function registerCommands(
     handler: async (args, ctx) => {
       const trimmed = args.trim();
       const sessionId = ctx.sessionManager.getSessionId();
-      const owned = (await listRuns()).filter((r) => r.parentSessionId === sessionId);
+      const owned = mergeSessionRuns(await listRuns(), liveRuns, sessionId);
 
       if (trimmed === "worktrees") {
         await handleWorktrees(ctx, liveRuns);
@@ -208,12 +274,30 @@ export function registerCommands(
 
       if (trimmed === "clear") {
         let closed = 0;
+        const blocks = await listAllBlockLocations();
         for (const run of owned) {
           if (!isTerminal(run.status) || run.status === "taken_over" || !run.rex) continue;
-          const obs = await observeProcess(run.rex);
-          if (obs.location && obs.process.state === "exited") {
-            await closeBlock(obs.location).catch(() => undefined);
-            closed += 1;
+          if (blocks !== null) {
+            const loc = blocks.get(run.rex.blockId);
+            if (!loc) continue;
+            const proc = await inspectProcessAt(loc);
+            if (proc.state !== "exited") continue;
+            try {
+              await closeBlock(loc);
+              closed += 1;
+            } catch {
+              // Leave count unchanged if Rex refuses or fails to close the block.
+            }
+          } else {
+            const obs = await observeProcess(run.rex);
+            if (obs.location && obs.process.state === "exited") {
+              try {
+                await closeBlock(obs.location);
+                closed += 1;
+              } catch {
+                // Leave count unchanged on failure.
+              }
+            }
           }
         }
         ctx.ui.notify(`Closed ${closed} finished pane(s)`, "info");
@@ -255,7 +339,11 @@ export function registerCommands(
 
         const isActive = liveRuns.has(selected.id);
         const canJump = Boolean(
-          selected.rex && (isActive || selected.keepOpen || selected.status === "taken_over"),
+          selected.rex &&
+          (isActive ||
+            selected.keepOpen ||
+            selected.status === "taken_over" ||
+            selected.status === "failed"),
         );
         const actions = [
           ...(canJump ? ["Jump to Rex pane"] : []),

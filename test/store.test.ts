@@ -87,7 +87,13 @@ describe("store", () => {
     });
 
     await writeFile(join(dir, "config.json"), JSON.stringify({ maxConcurrent: 0 }));
-    await expect(readConfig()).rejects.toThrow("Invalid subagent config");
+    await expect(readConfig()).rejects.toThrow(/\/maxConcurrent.*>= 1/);
+
+    await writeFile(join(dir, "config.json"), JSON.stringify({ maxConcurent: 2 }));
+    await expect(readConfig()).rejects.toThrow(/maxConcurent/);
+
+    await writeFile(join(dir, "config.json"), JSON.stringify({ placement: "popup" }));
+    await expect(readConfig()).rejects.toThrow(/\/placement/);
   });
 
   it("handles atomic takeover claims and respects existing results", async () => {

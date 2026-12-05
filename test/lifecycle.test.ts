@@ -350,7 +350,7 @@ console.log(JSON.stringify({}));
     const run = makeRun("aaaaaaaaaaaaaaaaaaaa", {
       background: true,
       status: "completed",
-      finishedAt: 200,
+      finishedAt: Date.now(),
     });
     await writeRun(run);
     await writeResult({
@@ -362,7 +362,7 @@ console.log(JSON.stringify({}));
       reason: null,
       sessionFile: "/tmp/s.jsonl",
       model: run.model,
-      finishedAt: 200,
+      finishedAt: Date.now(),
     });
 
     const h = createHarness();
@@ -394,7 +394,7 @@ console.log(JSON.stringify({}));
     const run2 = makeRun("bbbbbbbbbbbbbbbbbbbb", {
       background: true,
       status: "completed",
-      finishedAt: 300,
+      finishedAt: Date.now(),
     });
     await writeRun(run2);
     await writeResult({
@@ -406,7 +406,7 @@ console.log(JSON.stringify({}));
       reason: null,
       sessionFile: "/tmp/s2.jsonl",
       model: run2.model,
-      finishedAt: 300,
+      finishedAt: Date.now(),
     });
 
     const p1 = h.emit("session_start", { type: "session_start", reason: "resume" });
@@ -426,6 +426,7 @@ console.log(JSON.stringify({}));
     process.env.PI_SUBAGENTS_COALESCE_MS = "10";
     try {
       // Create 260 finished runs with long labels so packBatchResults hits DEFAULT_MAX_BYTES and splits batches.
+      const baseTime = Date.now();
       const finishedIds: string[] = [];
       await Promise.all(
         Array.from({ length: 260 }, async (_, idx) => {
@@ -435,8 +436,8 @@ console.log(JSON.stringify({}));
             label: `${"lbl-".repeat(25)}${idx}`,
             background: true,
             status: "completed",
-            createdAt: 100 + idx,
-            finishedAt: 200 + idx,
+            createdAt: baseTime - 1000 + idx,
+            finishedAt: baseTime - 500 + idx,
           });
           await writeRun(run);
           await writeResult({
@@ -448,7 +449,7 @@ console.log(JSON.stringify({}));
             reason: null,
             sessionFile: `/tmp/s-${idx}.jsonl`,
             model: run.model,
-            finishedAt: 200 + idx,
+            finishedAt: baseTime - 500 + idx,
           });
         }),
       );
@@ -484,6 +485,7 @@ console.log(JSON.stringify({}));
       expect(waitText).toMatch(/omitted|overflow/i);
 
       // Now verify idle delivery schedules overflow batches automatically instead of stranding them.
+      await rm(join(tmp, "state", "runs", liveId), { recursive: true, force: true });
       h.branch.length = 0;
       h.sentMessages.length = 0;
       h.setIdle(true);

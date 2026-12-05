@@ -77,6 +77,16 @@ export interface BranchNode {
   message?: { role?: string; toolName?: string; details?: unknown };
 }
 
+export function sanitizeLabel(raw: string | undefined, fallback: string): string {
+  const clean = (raw ?? "")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  return clean || fallback;
+}
+
 export function resolveModelSettings(
   parent: ModelSettings | undefined,
   input: { provider?: string; model?: string; thinking?: ModelThinkingLevel },
@@ -347,9 +357,14 @@ export class ConcurrencyGate {
     return this.makeRelease();
   }
 
-  async acquire(maxConcurrent: number, signal?: AbortSignal): Promise<() => void> {
+  async acquire(
+    maxConcurrent: number,
+    signal?: AbortSignal,
+    onWait?: () => void,
+  ): Promise<() => void> {
     if (signal?.aborted) throw new Error("Aborted before launch");
     if (this.active < maxConcurrent) return this.holdExisting();
+    onWait?.();
     await new Promise<void>((resolve, reject) => {
       const waiter = {
         max: maxConcurrent,
@@ -436,6 +451,15 @@ export async function terminateRexPane(location: RexLocation, keepOpen: boolean)
  * Prepares a run record, creates optional worktree, spawns Pi in Rex, and returns
  * a handle that resolves when the subagent completes, is taken over, or is cancelled.
  */
+export interface LaunchStageInfo {
+  id: string;
+  label: string;
+  access: RunRecord["access"];
+  worktree: boolean;
+  stage: string;
+  createdAt: number;
+}
+
 export async function launchSubagent(options: {
   input: LaunchInput;
   ctx: ExtensionContext;
@@ -445,11 +469,23 @@ export async function launchSubagent(options: {
   liveRuns: Map<string, ActiveRun>;
   reservedRepos: Map<string, { id: string; label: string }>;
   signal?: AbortSignal;
+  onStage?: (info: LaunchStageInfo) => void;
   onChange?: (run: RunRecord) => void;
   onWaiting?: (run: RunRecord) => void;
 }): Promise<ActiveRun> {
-  const { input, ctx, entry, events, gate, liveRuns, reservedRepos, signal, onChange, onWaiting } =
-    options;
+  const {
+    input,
+    ctx,
+    entry,
+    events,
+    gate,
+    liveRuns,
+    reservedRepos,
+    signal,
+    onStage,
+    onChange,
+    onWaiting,
+  } = options;
   if (!input.task.trim()) throw new Error("Subagent task must not be empty");
 
   const rex = await requireLocalRex();
@@ -488,7 +524,8 @@ export async function launchSubagent(options: {
   }
 
   const id = randomBytes(10).toString("hex");
-  const label = input.label?.trim() || `sub-${id.slice(0, 6)}`;
+  const label = sanitizeLabel(input.label, `sub-${id.slice(0, 6)}`);
+  const createdAt = Date.now();
   const placement = input.placement ?? config.placement;
   const keepOpen = config.keepOpen;
 
@@ -519,6 +556,14 @@ export async function launchSubagent(options: {
   try {
     if (input.worktree) {
       if (!baseRepo) throw new Error(`worktree: true requires a git repository (${requestedCwd})`);
+      onStage?.({
+        id,
+        label,
+        access: runAccess,
+        worktree: true,
+        stage: "creating worktree…",
+        createdAt,
+      });
       const created = await createWorktree(baseRepo, requestedCwd, label, id);
       worktree = created.worktree;
       effectiveCwd = created.cwd;
@@ -550,12 +595,21 @@ export async function launchSubagent(options: {
       waiting: null,
       sessionFile: null,
       diagnostic: null,
-      createdAt: Date.now(),
+      createdAt,
       finishedAt: null,
     };
     await writeRun(run);
 
-    releaseSlot = await gate.acquire(config.maxConcurrent, signal);
+    releaseSlot = await gate.acquire(config.maxConcurrent, signal, () => {
+      onStage?.({
+        id,
+        label,
+        access: runAccess,
+        worktree: input.worktree === true,
+        stage: "queued…",
+        createdAt,
+      });
+    });
     if (signal?.aborted) throw new Error("Aborted before launch");
 
     const argv = await buildChildArgv(run, entry, input.task, continueSessionFile);
