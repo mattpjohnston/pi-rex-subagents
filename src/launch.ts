@@ -140,8 +140,10 @@ export async function buildChildArgv(
   const paths = runPaths(run.id);
   const args = [
     piBin,
+    "--provider",
+    run.model.provider,
     "--model",
-    `${run.model.provider}/${run.model.model}`,
+    run.model.model,
     "--thinking",
     run.model.thinking,
     "--session-dir",
@@ -369,10 +371,8 @@ export async function launchSubagent(options: {
   const { input, ctx, entry, events, gate, liveRuns, reservedRepos, signal, onChange, onWaiting } =
     options;
   if (!input.task.trim()) throw new Error("Subagent task must not be empty");
-  const sessionId = process.env.REX_SESSION;
-  if (!sessionId) throw new Error("REX_SESSION is not set; start Pi inside Rex to use subagents");
 
-  await requireLocalRex();
+  const rex = await requireLocalRex();
   const config = await readConfig();
   const parentModel: ModelSettings | undefined = ctx.model
     ? { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? "off" }
@@ -464,8 +464,8 @@ export async function launchSubagent(options: {
 
     const argv = await buildChildArgv(run, entry, input.task, continueSessionFile);
     run.rex = await openPane({
-      sessionId,
-      parentBlockId: process.env.REX_BLOCK,
+      sessionId: rex.sessionId,
+      parentBlockId: rex.blockId ?? process.env.REX_BLOCK,
       label,
       cwd: effectiveCwd,
       placement,

@@ -12,7 +12,7 @@ import {
   resolveModelSettings,
   type ActiveRun,
 } from "../src/launch.ts";
-import { RexEvents } from "../src/rex.ts";
+import { openPane, requireLocalRex, RexEvents } from "../src/rex.ts";
 import { markTakenOver, writeResult, type RunRecord } from "../src/store.ts";
 
 let tmp: string;
@@ -45,7 +45,12 @@ const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
 
 if (args[0] === "whoami") {
-  console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock" }));
+  console.log(JSON.stringify({
+    endpoint: "unix:/tmp/fake-rex.sock",
+    session_id: "session:parent",
+    window_id: "win:parent",
+    block_id: "block:parent",
+  }));
   process.exit(0);
 }
 if (args[0] === "events") {
@@ -413,5 +418,132 @@ describe("launch", () => {
     expect(await second.cancel()).toBe("cancelled");
     await Promise.all([first.done, second.done]);
     expect(reservedRepos.size).toBe(0);
+  });
+
+  it("resolves live Rex context via rex whoami without REX_SESSION and rejects missing session/remote", async () => {
+    const log = join(tmp, "rex-whoami.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "complete");
+    delete process.env.REX_SESSION;
+    delete process.env.REX_BLOCK;
+
+    const who = await requireLocalRex();
+    expect(who).toEqual({
+      sessionId: "session:parent",
+      windowId: "win:parent",
+      blockId: "block:parent",
+    });
+
+    const handle = await launchSubagent({
+      input: { task: "say hi", label: "no-rex-session", placement: "split", background: true },
+      ctx: fakeCtx(tmp),
+      entry: "/ext/index.ts",
+      events,
+      gate: new ConcurrencyGate(),
+      liveRuns: new Map(),
+      reservedRepos: new Map(),
+    });
+    expect(handle.run.rex?.sessionId).toBe("session:parent");
+    await writeResult({
+      version: 2,
+      runId: handle.run.id,
+      outcome: "completed",
+      assistantText: "ok",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: "/tmp/s.jsonl",
+      model: handle.run.model,
+      finishedAt: Date.now(),
+    });
+    await handle.done;
+
+    const calls = await readFile(log, "utf8");
+    expect(calls).toContain('"split","-s","session:parent","-b","block:parent"');
+
+    // Rejects remote endpoint and missing session_id.
+    const badRex = join(tmp, "bad-rex");
+    await writeFile(
+      badRex,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ endpoint: "tcp://127.0.0.1:9999", session_id: "session:parent" }));
+`,
+      { mode: 0o755 },
+    );
+    await chmod(badRex, 0o755);
+    process.env.PI_SUBAGENTS_REX = badRex;
+    await expect(requireLocalRex()).rejects.toThrow("local Rex");
+
+    await writeFile(
+      badRex,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: null }));
+`,
+      { mode: 0o755 },
+    );
+    await expect(requireLocalRex()).rejects.toThrow("Rex session");
+  });
+
+  it("forwards PATH on --shell none placements (tab, split, detached)", async () => {
+    const log = join(tmp, "rex-path.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+
+    for (const placement of ["tab", "split", "detached"] as const) {
+      await openPane({
+        sessionId: "session:parent",
+        parentBlockId: "block:parent",
+        label: `p-${placement}`,
+        cwd: tmp,
+        placement,
+        keepOpen: false,
+        argv: ["/usr/bin/env", "pi"],
+      });
+    }
+
+    const lines = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    const spawnCalls = lines.filter((args) => args[0] === "window" || args[0] === "split");
+    expect(spawnCalls).toHaveLength(3);
+    for (const args of spawnCalls) {
+      const envIdx = args.indexOf("--env");
+      expect(envIdx).toBeGreaterThan(-1);
+      expect(args[envIdx + 1]).toBe("PATH");
+    }
+  });
+
+  it("passes --provider and --model separately so colon-containing model IDs are preserved", async () => {
+    for (const model of [
+      { provider: "ollama", model: "qwen2.5-coder:32b", thinking: "low" as const },
+      { provider: "openrouter", model: "deepseek/deepseek-r1:free", thinking: "medium" as const },
+    ]) {
+      const run: RunRecord = {
+        version: 2,
+        id: "aaaaaaaaaaaaaaaaaaaa",
+        label: "colon-model",
+        parentSessionId: "sess-1",
+        cwd: tmp,
+        repoRoot: null,
+        access: "write",
+        background: false,
+        placement: "tab",
+        keepOpen: false,
+        model,
+        continueFrom: null,
+        rex: null,
+        status: "queued",
+        waiting: null,
+        sessionFile: null,
+        diagnostic: null,
+        createdAt: 1,
+        finishedAt: null,
+      };
+      const argv = await buildChildArgv(run, "/ext/index.ts", "check");
+      const provIdx = argv.indexOf("--provider");
+      const modelIdx = argv.indexOf("--model");
+      expect(provIdx).toBeGreaterThan(-1);
+      expect(modelIdx).toBeGreaterThan(-1);
+      expect(argv[provIdx + 1]).toBe(model.provider);
+      expect(argv[modelIdx + 1]).toBe(model.model);
+    }
   });
 });

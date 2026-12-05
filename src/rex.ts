@@ -72,11 +72,25 @@ export async function rexJson(args: string[]): Promise<Record<string, unknown>> 
   return asObject(JSON.parse(reply.stdout));
 }
 
-export async function requireLocalRex(): Promise<void> {
+export interface RexWhoami {
+  sessionId: string;
+  windowId: string | null;
+  blockId: string | null;
+}
+
+export async function requireLocalRex(): Promise<RexWhoami> {
   const who = await rexJson(["whoami", "--json"]);
   if (typeof who.endpoint !== "string" || !who.endpoint.startsWith("unix:")) {
     throw new Error("pi-rex-subagents requires a local Rex server");
   }
+  if (typeof who.session_id !== "string" || who.session_id.length === 0) {
+    throw new Error("Not running inside a Rex session; start Pi inside Rex to use subagents");
+  }
+  return {
+    sessionId: who.session_id,
+    windowId: typeof who.window_id === "string" ? who.window_id : null,
+    blockId: typeof who.block_id === "string" ? who.block_id : null,
+  };
 }
 
 export async function locateBlock(
@@ -120,7 +134,7 @@ export async function openPane(options: {
   const { sessionId, parentBlockId, label, cwd, placement, keepOpen, argv } = options;
 
   if (placement === "split") {
-    if (!parentBlockId) throw new Error("split placement requires REX_BLOCK");
+    if (!parentBlockId) throw new Error("split placement requires a Rex parent block ID");
     const args = [
       "split",
       "-s",
@@ -136,6 +150,7 @@ export async function openPane(options: {
       ...(keepOpen ? ["--keep-open"] : []),
       "--shell",
       "none",
+      ...(process.env.PATH ? ["--env", "PATH"] : []),
       "--json",
       "--",
       ...argv,
@@ -148,7 +163,7 @@ export async function openPane(options: {
   }
 
   if (placement === "float") {
-    if (!parentBlockId) throw new Error("float placement requires REX_BLOCK");
+    if (!parentBlockId) throw new Error("float placement requires a Rex parent block ID");
     const parent = await locateBlock(parentBlockId, sessionId);
     if (!parent?.windowId) throw new Error("Parent pane is not inside a Rex window");
     const reply = await rexJson([
@@ -194,6 +209,7 @@ export async function openPane(options: {
     ...(keepOpen ? ["--keep-open"] : []),
     "--shell",
     "none",
+    ...(process.env.PATH ? ["--env", "PATH"] : []),
     "--json",
     "--",
     ...argv,
