@@ -8,6 +8,8 @@ import {
   renderSubagentResults,
 } from "../src/index.ts";
 import {
+  createDeliveryGate,
+  createPendingDeliverer,
   deliveredRunIds,
   formatRunResult,
   packBatchResults,
@@ -354,5 +356,55 @@ describe("delivery & outcomes", () => {
       },
     ]);
     expect([...ids].sort()).toEqual(["run-1", "run-2", "run-3"]);
+  });
+
+  it("keeps the send inside the gate so a clear waits for it", async () => {
+    const gate = createDeliveryGate();
+    const events: string[] = [];
+    let releaseSend!: () => void;
+    const sendHeld = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    let markSendStarted!: () => void;
+    const sendStarted = new Promise<void>((resolve) => {
+      markSendStarted = resolve;
+    });
+    const deliver = createPendingDeliverer<object>({
+      gate,
+      collect: async (_ctx, inflight) => {
+        inflight.add("run-a");
+        return {
+          content: "done",
+          runIds: ["run-a"],
+          summaries: [{ runId: "run-a", label: "job", status: "completed" }],
+          hasMore: false,
+        };
+      },
+      send: async () => {
+        events.push("send:start");
+        markSendStarted();
+        await sendHeld;
+        events.push("send:end");
+      },
+      schedule: () => undefined,
+    });
+    const delivering = deliver({}, true);
+    await sendStarted;
+
+    let clearSawMark = false;
+    const clearing = gate.run(async (inflight) => {
+      clearSawMark = inflight.has("run-a");
+      events.push("clear");
+      inflight.clear();
+    });
+    // The clear must stay queued until the gated send completes.
+    await Promise.resolve();
+    expect(events).toEqual(["send:start"]);
+
+    releaseSend();
+    await Promise.all([delivering, clearing]);
+    expect(clearSawMark).toBe(true);
+    expect(events).toEqual(["send:start", "send:end", "clear"]);
+    expect(await gate.run(async (inflight) => inflight.has("run-a"))).toBe(false);
   });
 });
