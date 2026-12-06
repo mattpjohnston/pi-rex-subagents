@@ -49,7 +49,7 @@ async function createFakeRex(
   mode: "complete" | "crash" | "hold",
 ): Promise<string> {
   const script = join(tmp, `fake-rex-${mode}`);
-  const code = `#!/usr/bin/env node
+  const code = `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
@@ -535,6 +535,44 @@ console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: nu
       layout?: { block?: { options?: { path_prepend?: string[] } } };
     };
     expect(payload.layout?.block?.options?.path_prepend).toEqual(expected);
+  });
+
+  it("forwards PATH when every segment is empty", async () => {
+    const log = join(tmp, "rex-empty-path.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = delimiter;
+    try {
+      for (const placement of ["tab", "split", "detached"] as const) {
+        await openPane({
+          sessionId: "session:parent",
+          parentBlockId: "block:parent",
+          label: `p-empty-${placement}`,
+          cwd: tmp,
+          placement,
+          keepOpen: false,
+          argv: ["/usr/bin/env", "pi"],
+        });
+      }
+    } finally {
+      process.env.PATH = prevPath;
+    }
+
+    const lines = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    const cliSpawns = lines.filter(
+      (args) => (args[0] === "window" && args[1] === "new") || args[0] === "split",
+    );
+    expect(cliSpawns).toHaveLength(3);
+    for (const args of cliSpawns) {
+      const envIdx = args.indexOf("--env");
+      expect(envIdx).toBeGreaterThan(-1);
+      expect(args[envIdx + 1]).toBe("PATH");
+      expect(envIdx).toBeLessThan(args.indexOf("--"));
+    }
   });
 
   it("passes --provider and --model separately so colon-containing model IDs are preserved", async () => {

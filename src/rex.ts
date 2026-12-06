@@ -38,11 +38,13 @@ const FLOAT_BOUNDS = [0.5, 0.04, 0.49, 0.92];
 
 /**
  * `--shell none` does not inherit PATH. CLI panes pass `--env PATH`;
- * `session.new_layer` passes the same segments as `path_prepend`.
+ * `session.new_layer` passes the non-empty segments as `path_prepend`.
  */
 function childPath(): { args: string[]; prepend: string[] } {
-  const prepend = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
-  return { args: prepend.length > 0 ? ["--env", "PATH"] : [], prepend };
+  const path = process.env.PATH;
+  const prepend = (path ?? "").split(delimiter).filter(Boolean);
+  // Empty segments mean the current directory, so only an unset/empty PATH omits the flag.
+  return { args: path ? ["--env", "PATH"] : [], prepend };
 }
 
 function asObject(value: unknown): Record<string, unknown> {
