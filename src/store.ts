@@ -1,5 +1,16 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
+import {
+  chmod,
+  link,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  unlink,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -217,6 +228,9 @@ export function mergeRunRecord(saved: RunRecord | null, incoming: RunRecord): Ru
       status: saved.status,
       finishedAt: saved.finishedAt,
       waiting: null,
+      sessionFile: saved.sessionFile,
+      diagnostic: saved.diagnostic,
+      worktree: saved.worktree,
     };
   }
   if (isTerminal(incoming.status)) return { ...incoming, waiting: null };
@@ -249,7 +263,15 @@ async function lockHolderDead(path: string): Promise<boolean> {
     return isMissing(error);
   }
   const pid = Number(text.trim());
-  if (!Number.isInteger(pid) || pid <= 0) return true;
+  if (!Number.isInteger(pid) || pid <= 0) {
+    // A writer may have created the lock but not written its PID yet; only give up once the
+    // empty file is old enough that no live writer could still be between those two steps.
+    try {
+      return Date.now() - (await stat(path)).mtimeMs > 1_000;
+    } catch (error) {
+      return isMissing(error);
+    }
+  }
   try {
     process.kill(pid, 0);
     return false;
@@ -258,20 +280,28 @@ async function lockHolderDead(path: string): Promise<boolean> {
   }
 }
 
+/** Publishes a lock file with its PID already inside, so waiters never see an empty owner. */
+async function createRunLock(path: string): Promise<void> {
+  const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    const file = await open(temp, "wx", 0o600);
+    try {
+      await file.writeFile(`${process.pid}\n`);
+    } finally {
+      await file.close();
+    }
+    await link(temp, path);
+  } finally {
+    await unlink(temp).catch(() => undefined);
+  }
+}
+
 async function acquireRunLock(path: string): Promise<() => Promise<void>> {
   const deadline = Date.now() + 5_000;
   for (;;) {
     try {
-      const file = await open(path, "wx", 0o600);
-      try {
-        await file.writeFile(`${process.pid}\n`);
-      } catch (error) {
-        await file.close();
-        await unlink(path).catch(() => undefined);
-        throw error;
-      }
+      await createRunLock(path);
       return async () => {
-        await file.close();
         await unlink(path).catch((error: unknown) => {
           if (!isMissing(error)) throw error;
         });
