@@ -301,6 +301,30 @@ export function packBatchResults(
   return { content: parts.join("\n\n---\n\n"), runIds, summaries };
 }
 
+/**
+ * Background delivery bookkeeping. The in-flight set exists only inside `run`,
+ * so a clear cannot land between marking a run and sending it.
+ */
+export function createDeliveryGate(): {
+  run<T>(fn: (inflight: Set<string>) => Promise<T>): Promise<T>;
+} {
+  const inflight = new Set<string>();
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    run(fn) {
+      const next = tail.then(
+        () => fn(inflight),
+        () => fn(inflight),
+      );
+      tail = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    },
+  };
+}
+
 export function deliveredRunIds(branch: readonly BranchNode[]): Set<string> {
   const ids = new Set<string>();
   const addFrom = (details: unknown) => {

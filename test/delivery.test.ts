@@ -8,6 +8,7 @@ import {
   renderSubagentResults,
 } from "../src/index.ts";
 import {
+  createDeliveryGate,
   deliveredRunIds,
   formatRunResult,
   packBatchResults,
@@ -354,5 +355,28 @@ describe("delivery & outcomes", () => {
       },
     ]);
     expect([...ids].sort()).toEqual(["run-1", "run-2", "run-3"]);
+  });
+
+  it("applies a clear only after the in-flight mark has been sent", async () => {
+    const gate = createDeliveryGate();
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const marked = gate.run(async (inflight) => {
+      inflight.add("run-a");
+      await hold;
+      return inflight.has("run-a");
+    });
+    let clearSawMark = false;
+    const cleared = gate.run(async (inflight) => {
+      clearSawMark = inflight.has("run-a");
+      inflight.clear();
+    });
+    release();
+    expect(await marked).toBe(true);
+    await cleared;
+    expect(clearSawMark).toBe(true);
+    expect(await gate.run(async (inflight) => inflight.has("run-a"))).toBe(false);
   });
 });
