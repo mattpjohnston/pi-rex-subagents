@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TSchema } from "typebox";
 import { Check, Errors } from "typebox/value";
@@ -204,6 +205,100 @@ export function isTerminal(status: RunRecord["status"]): status is Outcome {
   return status !== "queued" && status !== "running";
 }
 
+/**
+ * The first terminal status written for a run stays, and a terminal run is never waiting.
+ * Writers save a whole record from memory; one that has not seen the end must not reopen it
+ * or leave a dialog wait on an ended run.
+ */
+export function mergeRunRecord(saved: RunRecord | null, incoming: RunRecord): RunRecord {
+  if (saved && isTerminal(saved.status)) {
+    return {
+      ...incoming,
+      status: saved.status,
+      finishedAt: saved.finishedAt,
+      waiting: null,
+    };
+  }
+  if (isTerminal(incoming.status)) return { ...incoming, waiting: null };
+  return { ...incoming };
+}
+
+const writeChains = new Map<string, Promise<void>>();
+
+function enqueueRunWrite<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const prev = writeChains.get(id) ?? Promise.resolve();
+  const result = prev.then(fn, fn);
+  let settled: Promise<void> = Promise.resolve();
+  settled = result.then(
+    () => {
+      if (writeChains.get(id) === settled) writeChains.delete(id);
+    },
+    () => {
+      if (writeChains.get(id) === settled) writeChains.delete(id);
+    },
+  );
+  writeChains.set(id, settled);
+  return result;
+}
+
+async function lockHolderDead(path: string): Promise<boolean> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    return isMissing(error);
+  }
+  const pid = Number(text.trim());
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "ESRCH";
+  }
+}
+
+async function acquireRunLock(path: string): Promise<() => Promise<void>> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      const file = await open(path, "wx", 0o600);
+      try {
+        await file.writeFile(`${process.pid}\n`);
+      } catch (error) {
+        await file.close();
+        await unlink(path).catch(() => undefined);
+        throw error;
+      }
+      return async () => {
+        await file.close();
+        await unlink(path).catch((error: unknown) => {
+          if (!isMissing(error)) throw error;
+        });
+      };
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+      if (await lockHolderDead(path)) {
+        await unlink(path).catch((unlinkError: unknown) => {
+          if (!isMissing(unlinkError)) throw unlinkError;
+        });
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error(`Timed out writing run record (${path})`);
+      await delay(20);
+    }
+  }
+}
+
+async function readSavedRun(path: string): Promise<RunRecord | null> {
+  try {
+    return parse(RunRecord, await readJson(path));
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+}
+
 export async function ensurePrivateDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   await chmod(path, 0o700);
@@ -232,7 +327,17 @@ export async function readJson(path: string): Promise<unknown> {
 }
 
 export async function writeRun(run: RunRecord): Promise<void> {
-  await atomicWriteJson(runPaths(run.id).run, run);
+  const paths = runPaths(run.id);
+  await ensurePrivateDir(paths.dir);
+  await enqueueRunWrite(run.id, async () => {
+    const release = await acquireRunLock(join(paths.dir, ".write.lock"));
+    try {
+      const saved = await readSavedRun(paths.run);
+      await atomicWriteJson(paths.run, mergeRunRecord(saved, run));
+    } finally {
+      await release();
+    }
+  });
 }
 
 export async function readRun(id: string): Promise<RunRecord> {

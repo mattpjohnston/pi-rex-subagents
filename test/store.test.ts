@@ -96,6 +96,62 @@ describe("store", () => {
     await expect(readConfig()).rejects.toThrow(/\/placement/);
   });
 
+  it("keeps the first terminal status when a stale copy is written again", async () => {
+    const id = "0123456789abcdef0123";
+    const watcher = sampleRun({ id, status: "running", diagnostic: "from watcher" });
+    await writeRun(watcher);
+    await writeRun(
+      sampleRun({
+        id,
+        status: "cancelled",
+        finishedAt: 50,
+        diagnostic: "cancelled by parent",
+        waiting: { kind: "permission", title: "Project trust", since: 10 },
+      }),
+    );
+    const ended = await readRun(id);
+    expect(ended.status).toBe("cancelled");
+    expect(ended.finishedAt).toBe(50);
+    expect(ended.waiting).toBeNull();
+
+    await writeRun(watcher);
+    const disk = await readRun(id);
+    expect(disk.status).toBe("cancelled");
+    expect(disk.finishedAt).toBe(50);
+    expect(disk.waiting).toBeNull();
+    expect(disk.diagnostic).toBe("from watcher");
+
+    await writeRun(
+      sampleRun({
+        id,
+        status: "failed",
+        finishedAt: 80,
+        diagnostic: "SIGTERM shutdown",
+      }),
+    );
+    const kept = await readRun(id);
+    expect(kept.status).toBe("cancelled");
+    expect(kept.finishedAt).toBe(50);
+    expect(kept.waiting).toBeNull();
+  });
+
+  it("still applies a non-terminal update, including waiting", async () => {
+    const id = "abcdefabcdefabcdefab";
+    await writeRun(sampleRun({ id, status: "queued", rex: null }));
+    await writeRun(
+      sampleRun({
+        id,
+        status: "running",
+        rex: { sessionId: "session:p", windowId: null, blockId: "block:1" },
+        waiting: { kind: "input", title: "Ask", since: 4 },
+      }),
+    );
+    const disk = await readRun(id);
+    expect(disk.status).toBe("running");
+    expect(disk.rex?.blockId).toBe("block:1");
+    expect(disk.waiting?.title).toBe("Ask");
+  });
+
   it("handles atomic takeover claims and respects existing results", async () => {
     const id = "11111111111111111111";
     await writeRun(sampleRun({ id }));
