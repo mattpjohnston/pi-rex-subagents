@@ -525,7 +525,9 @@ console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: nu
     expect(cliSpawns).toHaveLength(3);
     for (const args of cliSpawns) {
       const envIdx = args.indexOf("--env");
+      expect(envIdx).toBeGreaterThan(-1);
       expect(args[envIdx + 1]).toBe("PATH");
+      expect(envIdx).toBeLessThan(args.indexOf("--"));
     }
     const layers = lines.filter((args) => args[0] === "api" && args[2] === "session.new_layer");
     expect(layers).toHaveLength(1);
