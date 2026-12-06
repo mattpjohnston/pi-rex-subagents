@@ -15,6 +15,7 @@ import {
   coalesceDelayMs,
   ConcurrencyGate,
   createDeliveryGate,
+  createPendingDeliverer,
   deliveredRunIds,
   DISMISSED_TYPE,
   formatCancelOutcome,
@@ -489,37 +490,22 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }, coalesceDelayMs());
   };
 
-  const deliverPending = (
-    ctx: ExtensionContext,
-    triggerTurn: boolean,
-    options?: { clearInflight?: boolean },
-  ): Promise<void> =>
-    enqueueDelivery(async (inflight) => {
-      if (options?.clearInflight) inflight.clear();
-      for (;;) {
-        const packed = await collectPendingLocked(ctx, inflight);
-        if (!packed) return;
-        try {
-          pi.sendMessage(
-            {
-              customType: RESULTS_TYPE,
-              content: packed.content,
-              display: true,
-              details: { runIds: packed.runIds, summaries: packed.summaries },
-            },
-            { triggerTurn, deliverAs: "followUp" },
-          );
-        } catch (error) {
-          for (const id of packed.runIds) inflight.delete(id);
-          throw error;
-        }
-        if (triggerTurn) {
-          if (packed.hasMore) scheduleDelivery();
-          return;
-        }
-        if (!packed.hasMore) return;
-      }
-    });
+  const deliverPending = createPendingDeliverer({
+    gate: deliveries,
+    collect: collectPendingLocked,
+    send: (_ctx, batch, triggerTurn) => {
+      pi.sendMessage(
+        {
+          customType: RESULTS_TYPE,
+          content: batch.content,
+          display: true,
+          details: { runIds: batch.runIds, summaries: batch.summaries },
+        },
+        { triggerTurn, deliverAs: "followUp" },
+      );
+    },
+    schedule: scheduleDelivery,
+  });
 
   const injectAtBoundary = async (
     event: { entries: SessionBoundaryDraft[]; outcome: string },

@@ -301,13 +301,15 @@ export function packBatchResults(
   return { content: parts.join("\n\n---\n\n"), runIds, summaries };
 }
 
+export interface DeliveryGate {
+  run<T>(fn: (inflight: Set<string>) => Promise<T>): Promise<T>;
+}
+
 /**
  * Background delivery bookkeeping. The in-flight set exists only inside `run`,
  * so a clear cannot land between marking a run and sending it.
  */
-export function createDeliveryGate(): {
-  run<T>(fn: (inflight: Set<string>) => Promise<T>): Promise<T>;
-} {
+export function createDeliveryGate(): DeliveryGate {
   const inflight = new Set<string>();
   let tail: Promise<unknown> = Promise.resolve();
   return {
@@ -322,6 +324,43 @@ export function createDeliveryGate(): {
       );
       return next;
     },
+  };
+}
+
+export interface DeliveryBatch {
+  content: string;
+  runIds: string[];
+  summaries: BatchSummary[];
+  hasMore: boolean;
+}
+
+/** Drains ready batches inside one gate callback so marking, sending, and any clear stay ordered. */
+export function createPendingDeliverer<TContext>(options: {
+  gate: DeliveryGate;
+  collect: (ctx: TContext, inflight: Set<string>) => Promise<DeliveryBatch | null>;
+  send: (ctx: TContext, batch: DeliveryBatch, triggerTurn: boolean) => void | Promise<void>;
+  schedule: () => void;
+}): (ctx: TContext, triggerTurn: boolean, options?: { clearInflight?: boolean }) => Promise<void> {
+  return async (ctx, triggerTurn, deliveryOptions) => {
+    await options.gate.run(async (inflight) => {
+      if (deliveryOptions?.clearInflight) inflight.clear();
+      for (;;) {
+        const batch = await options.collect(ctx, inflight);
+        if (!batch) return;
+        try {
+          const sent = options.send(ctx, batch, triggerTurn);
+          if (sent) await sent;
+        } catch (error) {
+          for (const id of batch.runIds) inflight.delete(id);
+          throw error;
+        }
+        if (triggerTurn) {
+          if (batch.hasMore) options.schedule();
+          return;
+        }
+        if (!batch.hasMore) return;
+      }
+    });
   };
 }
 
