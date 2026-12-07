@@ -108,9 +108,10 @@ if (mode === "finish") {
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   out({ ok: true, phase: "done", id: run.id, status });
-  process.exit(0);
 }
 
+// Stay alive after reporting a finished run, so the probe can prove the writer lock was released
+// by the run settling rather than by this process exiting.
 await new Promise((resolve) => {
   process.stdin.on("end", resolve);
   process.stdin.resume();

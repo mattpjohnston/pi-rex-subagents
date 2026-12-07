@@ -473,16 +473,17 @@ async function taskWriters() {
         check();
       });
     }
-    finisher.stop();
-    held.length = 0;
-
     let restartedOk = false;
     if (done && done.status === "completed") {
       const again = startWorker("hold", { ...freshSpec, label: "writer-c" }, freshEnv);
       held.push(again);
       const restarted = await again.first;
-      restartedOk = Boolean(restarted.ok);
+      // The closer must still be alive: a lock released only when its process dies must not pass.
+      const stillAlive = finisher.child.exitCode === null && finisher.child.signalCode === null;
+      restartedOk = Boolean(restarted.ok) && stillAlive;
     }
+    for (const worker of held) worker.stop();
+    held.length = 0;
     award(rows, "a writer can start again after the previous one finishes", 2, restartedOk ? 2 : 0);
 
     const { Check } = await import("typebox/value");
