@@ -1,7 +1,15 @@
 import type { MessageRenderer, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { renderSubagentCall, renderSubagentResult, renderSubagentResults } from "../src/index.ts";
 import {
+  renderControlCall,
+  renderControlResult,
+  renderSubagentCall,
+  renderSubagentResult,
+  renderSubagentResults,
+} from "../src/index.ts";
+import {
+  createDeliveryGate,
+  createPendingDeliverer,
   deliveredRunIds,
   formatRunResult,
   packBatchResults,
@@ -209,6 +217,126 @@ describe("delivery & outcomes", () => {
       {} as never,
     ).render(80);
     expect(expanded.join("\n")).toContain("Run: abc");
+
+    // When details is undefined (tool threw an error), render ✗ error + first lines of rawText.
+    const errored = renderSubagentResult(
+      {
+        content: [
+          { type: "text", text: "Another writer (w1) is already running\nPass worktree: true" },
+        ],
+        details: undefined as never,
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(errored.join("\n")).toContain("✗ error");
+    expect(errored.join("\n")).toContain("Another writer (w1) is already running");
+    expect(errored.join("\n")).not.toContain("✗ done");
+
+    // renderSubagentCall shows [worktree] alongside inspect/read, model/thinking overrides, continueFrom, and single-line label.
+    const comboCall = renderSubagentCall(
+      {
+        task: "Investigate",
+        label: "line1\nline2\tcol",
+        access: "inspect",
+        worktree: true,
+        provider: "ollama",
+        model: "qwen2.5-coder:32b",
+        thinking: "high",
+        continueFrom: "0123456789abcdef0123",
+      },
+      theme,
+      {} as never,
+    ).render(140);
+    expect(comboCall[0]).toContain("subagent line1 line2 col");
+    expect(comboCall[0]).not.toContain("\n");
+    expect(comboCall[0]).toContain("inspect");
+    expect(comboCall[0]).toContain("worktree");
+    expect(comboCall[0]).toContain("ollama/qwen2.5-coder:32b");
+    expect(comboCall[0]).toContain("thinking:high");
+    expect(comboCall[0]).toContain("continue:01234567");
+
+    // subagent_control compact renderCall / renderResult.
+    const ctrlListCall = renderControlCall({ operation: "list" }, theme, {} as never).render(80);
+    expect(ctrlListCall[0]).toContain("subagent_control list");
+
+    const ctrlWaitCall = renderControlCall(
+      { operation: "wait", runIds: ["aaaa1111bbbb2222cccc", "dddd3333eeee4444ffff"] },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(ctrlWaitCall[0]).toContain("subagent_control wait");
+    expect(ctrlWaitCall[0]).toContain("2 runs");
+
+    const ctrlListRes = renderControlResult(
+      {
+        content: [{ type: "text", text: "{}" }],
+        details: {
+          operation: "list",
+          runs: [
+            { runId: "aaaa1111bbbb2222cccc", label: "alpha", status: "running" },
+            { runId: "dddd3333eeee4444ffff", label: "beta", status: "completed" },
+          ],
+        },
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(ctrlListRes.join("\n")).toContain("2 runs");
+    expect(ctrlListRes.join("\n")).toContain("alpha (running)");
+    expect(ctrlListRes.join("\n")).not.toContain("{");
+
+    const ctrlErrRes = renderControlResult(
+      {
+        content: [{ type: "text", text: "wait refused: invalid runIds" }],
+        details: undefined as never,
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(ctrlErrRes.join("\n")).toContain("✗ error");
+    expect(ctrlErrRes.join("\n")).toContain("wait refused: invalid runIds");
+
+    const ctrlWaitRes = renderControlResult(
+      {
+        content: [{ type: "text", text: "full wait payload" }],
+        details: {
+          operation: "wait",
+          runIds: ["r1"],
+          overflowed: ["r2"],
+          stillRunning: ["r3"],
+        },
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(ctrlWaitRes.join("\n")).toContain("1 returned · 1 omitted · 1 running");
+
+    const ctrlCancelRes = renderControlResult(
+      {
+        content: [{ type: "text", text: "Cancelled run r1 (worker)." }],
+        details: { operation: "cancel", outcome: "cancelled", label: "worker", runIds: ["r1"] },
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(ctrlCancelRes.join("\n")).toContain("✓ Cancelled run r1 (worker).");
+
+    const ctrlNarrow = renderControlResult(
+      {
+        content: [{ type: "text", text: "waiting ".repeat(20) }],
+        details: { operation: "wait" },
+      },
+      { expanded: false, isPartial: true },
+      theme,
+      {} as never,
+    ).render(25);
+    for (const line of ctrlNarrow) expect(line.length).toBeLessThanOrEqual(25);
   });
 
   it("tracks delivered run IDs from both background deliveries and wait tool results", () => {
@@ -228,5 +356,55 @@ describe("delivery & outcomes", () => {
       },
     ]);
     expect([...ids].sort()).toEqual(["run-1", "run-2", "run-3"]);
+  });
+
+  it("keeps the send inside the gate so a clear waits for it", async () => {
+    const gate = createDeliveryGate();
+    const events: string[] = [];
+    let releaseSend!: () => void;
+    const sendHeld = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    let markSendStarted!: () => void;
+    const sendStarted = new Promise<void>((resolve) => {
+      markSendStarted = resolve;
+    });
+    const deliver = createPendingDeliverer<object>({
+      gate,
+      collect: async (_ctx, inflight) => {
+        inflight.add("run-a");
+        return {
+          content: "done",
+          runIds: ["run-a"],
+          summaries: [{ runId: "run-a", label: "job", status: "completed" }],
+          hasMore: false,
+        };
+      },
+      send: async () => {
+        events.push("send:start");
+        markSendStarted();
+        await sendHeld;
+        events.push("send:end");
+      },
+      schedule: () => undefined,
+    });
+    const delivering = deliver({}, true);
+    await sendStarted;
+
+    let clearSawMark = false;
+    const clearing = gate.run(async (inflight) => {
+      clearSawMark = inflight.has("run-a");
+      events.push("clear");
+      inflight.clear();
+    });
+    // The clear must stay queued until the gated send completes.
+    await Promise.resolve();
+    expect(events).toEqual(["send:start"]);
+
+    releaseSend();
+    await Promise.all([delivering, clearing]);
+    expect(clearSawMark).toBe(true);
+    expect(events).toEqual(["send:start", "send:end", "clear"]);
+    expect(await gate.run(async (inflight) => inflight.has("run-a"))).toBe(false);
   });
 });

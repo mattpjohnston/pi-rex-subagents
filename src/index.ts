@@ -14,27 +14,36 @@ import {
   attachToRun,
   coalesceDelayMs,
   ConcurrencyGate,
+  createDeliveryGate,
+  createPendingDeliverer,
   deliveredRunIds,
+  DISMISSED_TYPE,
+  formatCancelOutcome,
   formatRunResult,
   LaunchInput,
   launchSubagent,
   packBatchResults,
   RESULTS_TYPE,
+  sanitizeLabel,
   type ActiveRun,
   type BatchSummary,
+  type LaunchStageInfo,
 } from "./launch.ts";
 import { registerReporter } from "./reporter.ts";
-import { RexEvents } from "./rex.ts";
+import { observeProcess, RexEvents, screenTail } from "./rex.ts";
 import {
   cleanupOldRuns,
   errorText,
+  isTakenOver,
   isTerminal,
   listRuns,
   readResult,
   readRun,
   writeRun,
+  type ResultFile,
   type RunRecord,
 } from "./store.ts";
+import { finishWorktree } from "./worktree.ts";
 
 const ENTRY = fileURLToPath(import.meta.url);
 const RUNTIME_CHANNEL = "pi-rex-subagents:runtime";
@@ -220,10 +229,19 @@ export const renderSubagentCall: NonNullable<
 > = (args, theme) => {
   const tags: string[] = [];
   if (args?.access && args.access !== "write") tags.push(args.access);
-  else if (args?.worktree) tags.push("worktree");
+  if (args?.worktree) tags.push("worktree");
   if (args?.background) tags.push("bg");
   if (args?.placement && args.placement !== "tab") tags.push(args.placement);
-  const label = args?.label?.trim() || "subagent";
+  if (args?.model?.trim()) {
+    const m = args.model.trim();
+    const p = args.provider?.trim();
+    tags.push(p && !m.startsWith(`${p}/`) ? `${p}/${m}` : m);
+  } else if (args?.provider?.trim()) {
+    tags.push(args.provider.trim());
+  }
+  if (args?.thinking) tags.push(`thinking:${args.thinking}`);
+  if (args?.continueFrom?.trim()) tags.push(`continue:${args.continueFrom.trim().slice(0, 8)}`);
+  const label = sanitizeLabel(args?.label, "subagent");
   const badgePlain = tags.length ? ` [${tags.join(" · ")}]` : "";
   const firstLine = (args?.task ?? "").trim().split("\n")[0]?.trim() ?? "";
 
@@ -262,36 +280,130 @@ export const renderSubagentResult: NonNullable<
       return wrapPlain(rawText, inner).map((line) => `  ${theme.fg("toolOutput", line)}`);
     }
 
-    if (details?.background) {
+    if (!details) {
+      const errLines = wrapPlain(rawText.trim() || "Tool call failed", inner).slice(0, 3);
+      return [
+        `  ${theme.fg("error", "✗")} ${theme.fg("muted", "error")}`,
+        ...errLines.map((line) => `  ${theme.fg("error", line)}`),
+      ];
+    }
+
+    if (details.background) {
       const wt = details.worktreeBranch ? ` · ${details.worktreeBranch}` : "";
       return [theme.fg("muted", `  ${clipPlain(`↳ running in background${wt}`, inner)}`)];
     }
 
-    const ok = details?.status === "completed";
-    const icon = ok ? "✓" : details?.status === "taken_over" ? "↗" : "✗";
+    const ok = details.status === "completed";
+    const icon = ok ? "✓" : details.status === "taken_over" ? "↗" : "✗";
     const color: Parameters<Theme["fg"]>[0] = ok
       ? "success"
-      : details?.status === "taken_over"
+      : details.status === "taken_over"
         ? "warning"
         : "error";
-    const dur = formatDuration(details?.elapsedMs);
+    const dur = formatDuration(details.elapsedMs);
     const meta = clipPlain(
-      [details?.status ?? "done", dur].filter(Boolean).join(" · "),
+      [details.status ?? "done", dur].filter(Boolean).join(" · "),
       Math.max(1, inner - 2),
     );
     const lines = [`  ${theme.fg(color, icon)} ${theme.fg("muted", meta)}`];
-    if (details?.worktreeBranch) {
+    if (details.worktreeBranch) {
       const note = details.worktreeKept ? ` (${details.worktreeKept})` : " (cleaned up)";
       lines.push(
         theme.fg("dim", `  ${clipPlain(`branch: ${details.worktreeBranch}${note}`, inner)}`),
       );
     }
-    if (details?.preview) {
+    if (details.preview) {
       for (const line of wrapPlain(details.preview, inner).slice(0, 3)) {
         lines.push(`  ${theme.fg("toolOutput", line)}`);
       }
     }
     return lines;
+  });
+};
+
+export interface ControlToolDetails {
+  operation?: "list" | "wait" | "cancel";
+  runIds?: string[];
+  runs?: { runId: string; label: string; status: RunRecord["status"] }[];
+  outcome?: RunRecord["status"];
+  label?: string;
+  overflowed?: string[];
+  stillRunning?: string[];
+}
+
+export const renderControlCall: NonNullable<
+  ToolDefinition<typeof ControlInput, ControlToolDetails>["renderCall"]
+> = (args, theme) => {
+  const op = args?.operation ?? "list";
+  let target = "";
+  if (op === "cancel" && args?.runId) target = ` ${args.runId.slice(0, 8)}`;
+  else if (op === "wait") {
+    const count = args?.runIds?.length ?? (args?.runId ? 1 : 0);
+    target =
+      count === 1 && (args?.runIds?.[0] || args?.runId)
+        ? ` ${(args.runIds?.[0] ?? args.runId ?? "").slice(0, 8)}`
+        : count > 1
+          ? ` ${count} runs`
+          : "";
+  }
+  return makeTextComponent((width) => [
+    clipPlain(`${theme.fg("toolTitle", theme.bold("subagent_control"))} ${op}${target}`, width),
+  ]);
+};
+
+export const renderControlResult: NonNullable<
+  ToolDefinition<typeof ControlInput, ControlToolDetails>["renderResult"]
+> = (result, options, theme) => {
+  const details = result.details;
+  const rawText = result.content
+    .filter((part) => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
+
+  return makeTextComponent((width) => {
+    const inner = Math.max(1, width - 2);
+    if (options.isPartial) {
+      return [theme.fg("muted", `  ${clipPlain(`▸ ${rawText.trim() || "working…"}`, inner)}`)];
+    }
+    if (options.expanded) {
+      return wrapPlain(rawText, inner).map((line) => `  ${theme.fg("toolOutput", line)}`);
+    }
+    if (!details) {
+      const errLines = wrapPlain(rawText.trim() || "Tool call failed", inner).slice(0, 3);
+      return [
+        `  ${theme.fg("error", "✗")} ${theme.fg("muted", "error")}`,
+        ...errLines.map((line) => `  ${theme.fg("error", line)}`),
+      ];
+    }
+    if (details.operation === "list" && details.runs) {
+      const list = details.runs;
+      if (list.length === 0) return [`  ${theme.fg("muted", "0 runs")}`];
+      const summary = list
+        .map((r) => `${sanitizeLabel(r.label, r.runId)} (${r.status})`)
+        .join(", ");
+      return [
+        `  ${theme.fg("success", "✓")} ${theme.fg("muted", clipPlain(`${list.length} runs: ${summary}`, Math.max(1, inner - 2)))}`,
+      ];
+    }
+    if (details.operation === "cancel") {
+      const ok = details.outcome === "cancelled";
+      const taken = details.outcome === "taken_over";
+      const icon = ok ? "✓" : taken ? "↗" : "✗";
+      const color: Parameters<Theme["fg"]>[0] = ok ? "success" : taken ? "warning" : "error";
+      const summary = rawText.trim().split("\n")[0] ?? details.outcome ?? "done";
+      return [
+        `  ${theme.fg(color, icon)} ${theme.fg("muted", clipPlain(summary, Math.max(1, inner - 2)))}`,
+      ];
+    }
+    const returned = details.runIds?.length ?? 0;
+    const overflowCount = details.overflowed?.length ?? 0;
+    const runningCount = details.stillRunning?.length ?? 0;
+    const parts = [`${returned} returned`];
+    if (overflowCount > 0) parts.push(`${overflowCount} omitted`);
+    if (runningCount > 0) parts.push(`${runningCount} running`);
+    return [
+      `  ${theme.fg("success", "✓")} ${theme.fg("muted", clipPlain(parts.join(" · "), Math.max(1, inner - 2)))}`,
+    ];
   });
 };
 
@@ -311,24 +423,31 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const events = new RexEvents();
   const gate = new ConcurrencyGate();
   const liveRuns = new Map<string, ActiveRun>();
+  const pendingRuns = new Map<string, LaunchStageInfo>();
   const reservedRepos = new Map<string, { id: string; label: string }>();
-  const inflightDeliveries = new Set<string>();
-  let deliveryQueue: Promise<unknown> = Promise.resolve();
+  const deliveries = createDeliveryGate();
+  const suppressedDeliveries = new Set<string>();
   let context: ExtensionContext | undefined;
   let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
 
   const updateWidget = () => {
     if (!context) return;
-    const active = [...liveRuns.values()]
-      .map((entry) => entry.run)
-      .sort(
-        (a, b) =>
-          Number(Boolean(b.waiting)) - Number(Boolean(a.waiting)) || a.createdAt - b.createdAt,
-      );
-    context.ui.setWidget(
-      "subagents",
-      active.length ? active.slice(0, 15).map(statusLine) : undefined,
-    );
+    const lines = [
+      ...[...liveRuns.values()].map((entry) => ({
+        waiting: Boolean(entry.run.waiting),
+        createdAt: entry.run.createdAt,
+        line: statusLine(entry.run),
+      })),
+      ...[...pendingRuns.values()].map((info) => ({
+        waiting: false,
+        createdAt: info.createdAt,
+        line: `${sanitizeLabel(info.label, info.id)} [${info.worktree ? "worktree" : info.access}] ${info.stage}`,
+      })),
+    ]
+      .sort((a, b) => Number(b.waiting) - Number(a.waiting) || a.createdAt - b.createdAt)
+      .slice(0, 15)
+      .map((entry) => entry.line);
+    context.ui.setWidget("subagents", lines.length ? lines : undefined);
   };
 
   const notifyWaiting = (run: RunRecord) => {
@@ -337,61 +456,67 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context.ui.notify(notice, "warning");
   };
 
-  /** Serialized so overlapping timer/boundary events never double-deliver the same run. */
-  const collectPending = (ctx: ExtensionContext) => {
-    const next = deliveryQueue.then(async () => {
-      const sessionId = ctx.sessionManager.getSessionId();
-      const delivered = deliveredRunIds(ctx.sessionManager.getBranch());
-      for (const id of inflightDeliveries) if (delivered.has(id)) inflightDeliveries.delete(id);
+  const enqueueDelivery = <T>(fn: (inflight: Set<string>) => Promise<T>): Promise<T> =>
+    deliveries.run(fn);
 
-      const ready: { run: RunRecord; result: Awaited<ReturnType<typeof readResult>> }[] = [];
-      for (const run of await listRuns()) {
-        if (run.parentSessionId !== sessionId || !run.background || !isTerminal(run.status))
-          continue;
-        if (delivered.has(run.id) || inflightDeliveries.has(run.id)) continue;
-        ready.push({ run, result: await readResult(run.id) });
+  const collectPendingLocked = async (ctx: ExtensionContext, inflight: Set<string>) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const delivered = deliveredRunIds(ctx.sessionManager.getBranch());
+    for (const id of inflight) if (delivered.has(id)) inflight.delete(id);
+
+    const ready: { run: RunRecord; result: Awaited<ReturnType<typeof readResult>> }[] = [];
+    for (const run of await listRuns()) {
+      if (run.parentSessionId !== sessionId || !run.background || !isTerminal(run.status)) {
+        continue;
       }
-      if (ready.length === 0) return null;
-      const packed = packBatchResults(ready);
-      if (packed.runIds.length === 0) return null;
-      for (const id of packed.runIds) inflightDeliveries.add(id);
-      return packed;
-    });
-    deliveryQueue = next.catch(() => undefined);
-    return next;
-  };
-
-  const deliverPending = async (ctx: ExtensionContext, triggerTurn: boolean) => {
-    const packed = await collectPending(ctx);
-    if (!packed) return;
-    pi.sendMessage(
-      {
-        customType: RESULTS_TYPE,
-        content: packed.content,
-        display: true,
-        details: { runIds: packed.runIds, summaries: packed.summaries },
-      },
-      { triggerTurn, deliverAs: "followUp" },
-    );
+      if (delivered.has(run.id) || inflight.has(run.id) || suppressedDeliveries.has(run.id)) {
+        continue;
+      }
+      const result = await readResult(run.id).catch(() => null);
+      ready.push({ run, result });
+    }
+    if (ready.length === 0) return null;
+    const packed = packBatchResults(ready);
+    if (packed.runIds.length === 0) return null;
+    for (const id of packed.runIds) inflight.add(id);
+    return { ...packed, hasMore: packed.runIds.length < ready.length };
   };
 
   const scheduleDelivery = () => {
     if (!context || !context.isIdle() || coalesceTimer) return;
     coalesceTimer = setTimeout(() => {
       coalesceTimer = undefined;
-      if (context?.isIdle()) void deliverPending(context, true);
+      if (context?.isIdle()) void deliverPending(context, true).catch(() => undefined);
     }, coalesceDelayMs());
   };
+
+  const deliverPending = createPendingDeliverer({
+    gate: deliveries,
+    collect: collectPendingLocked,
+    send: (_ctx, batch, triggerTurn) => {
+      pi.sendMessage(
+        {
+          customType: RESULTS_TYPE,
+          content: batch.content,
+          display: true,
+          details: { runIds: batch.runIds, summaries: batch.summaries },
+        },
+        { triggerTurn, deliverAs: "followUp" },
+      );
+    },
+    schedule: scheduleDelivery,
+  });
 
   const injectAtBoundary = async (
     event: { entries: SessionBoundaryDraft[]; outcome: string },
     ctx: ExtensionContext,
   ) => {
     if (event.outcome !== "completed") return;
-    const packed = await collectPending(ctx);
+    const packed = await enqueueDelivery((inflight) => collectPendingLocked(ctx, inflight));
     if (!packed) return;
     clearTimeout(coalesceTimer);
     coalesceTimer = undefined;
+    if (packed.hasMore) scheduleDelivery();
     return {
       entries: [
         ...event.entries,
@@ -407,17 +532,61 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     };
   };
 
-  const reattachBackground = async (ctx: ExtensionContext) => {
+  const reconcileRuns = async (ctx: ExtensionContext) => {
     const sessionId = ctx.sessionManager.getSessionId();
     for (const run of await listRuns()) {
-      if (
-        run.parentSessionId !== sessionId ||
-        !run.background ||
-        isTerminal(run.status) ||
-        liveRuns.has(run.id)
-      ) {
+      if (isTerminal(run.status) || liveRuns.has(run.id)) continue;
+
+      if (!run.background) {
+        if (!run.rex) {
+          if (run.parentSessionId !== sessionId) continue;
+          run.status = "failed";
+          run.diagnostic = "Parent exited before launch";
+          run.waiting = null;
+          if (run.worktree) run.worktree = await finishWorktree(run.worktree);
+          run.finishedAt = Date.now();
+          await writeRun(run);
+          continue;
+        }
+        if (await isTakenOver(run.id)) {
+          run.status = "taken_over";
+          run.waiting = null;
+          run.finishedAt = Date.now();
+          await writeRun(run);
+          continue;
+        }
+        const obs = await observeProcess(run.rex);
+        if (obs.process.state !== "exited") continue;
+
+        let result: ResultFile | null = null;
+        let resultError: unknown;
+        try {
+          result = await readResult(run.id);
+        } catch (error) {
+          resultError = error;
+        }
+        run.waiting = null;
+        if (result) {
+          run.sessionFile = result.sessionFile;
+          run.model = result.model;
+          run.status = result.outcome;
+        } else if (resultError) {
+          run.status = "failed";
+          run.diagnostic = `Corrupt result.json: ${errorText(resultError)}`;
+        } else {
+          run.status = "failed";
+          const tail = await screenTail(run.rex);
+          run.diagnostic = tail
+            ? `Exited without writing a result.\nLast terminal lines:\n${tail}`
+            : "Exited without writing a result.";
+        }
+        if (run.worktree) run.worktree = await finishWorktree(run.worktree);
+        run.finishedAt = Date.now();
+        await writeRun(run);
         continue;
       }
+
+      if (run.parentSessionId !== sessionId) continue;
       if (!run.rex) {
         run.status = "failed";
         run.diagnostic = "Parent exited before launch";
@@ -443,7 +612,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         onWaiting: notifyWaiting,
       });
       void handle.done.then(
-        () => scheduleDelivery(),
+        () => {
+          if (!suppressedDeliveries.has(run.id)) scheduleDelivery();
+        },
         () => undefined,
       );
     }
@@ -453,7 +624,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context = ctx;
     void cleanupOldRuns().catch(() => undefined);
     if (event.reason === "reload" || event.reason === "resume" || event.reason === "startup") {
-      await reattachBackground(ctx);
+      await reconcileRuns(ctx);
     }
     updateWidget();
     await deliverPending(ctx, ctx.isIdle());
@@ -474,10 +645,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context = ctx;
     clearTimeout(coalesceTimer);
     coalesceTimer = undefined;
-    // Anything committed by boundary hooks is now on the branch; clear any rejected drafts so they retry.
-    inflightDeliveries.clear();
-    if (event.aborted) return;
-    await deliverPending(ctx, true);
+    if (event.aborted) {
+      await enqueueDelivery(async (inflight) => {
+        inflight.clear();
+      });
+      return;
+    }
+    await deliverPending(ctx, true, { clearInflight: true });
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -496,36 +670,74 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     context = undefined;
   });
 
-  registerCommands(pi, liveRuns, updateWidget);
+  const cancelRunByUser = async (active: ActiveRun): Promise<RunRecord["status"]> => {
+    suppressedDeliveries.add(active.run.id);
+    const outcome = await active.cancel();
+    if (outcome === "cancelled" || outcome === "taken_over") {
+      pi.appendEntry(DISMISSED_TYPE, { runIds: [active.run.id] });
+    } else {
+      suppressedDeliveries.delete(active.run.id);
+      if (isTerminal(outcome) && active.run.background && context?.isIdle()) {
+        scheduleDelivery();
+      }
+    }
+    return outcome;
+  };
+
+  registerCommands(pi, liveRuns, updateWidget, cancelRunByUser, () =>
+    context?.sessionManager.getSessionId(),
+  );
 
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
     description:
-      "Delegate a task to a fresh interactive Pi session in an unfocused Rex tab (closes automatically when done). Multiple foreground calls in one turn run in parallel — prefer the default foreground mode whenever you need the results for your reply. Use background: true only when the user wants to keep chatting while a long task runs. access is write (default, full tools), inspect (full tools including bash/MCP except edit and write; runs in parallel freely), or read (read, grep, find, ls only, no MCP). Use worktree: true for parallel writers in the same git repository. Default placement is tab; only set placement (split, float, detached) when the user explicitly asks for that layout. Returns Rex session/block IDs so you can also inspect or arrange panes with the rex CLI.",
+      "Delegate a task to a fresh interactive Pi session in an unfocused Rex tab (closes automatically when done). Multiple foreground calls in one turn run in parallel — prefer the default foreground mode whenever you need the results for your reply. Use background: true only when the user wants to keep chatting while a long task runs. access is write (default, full tools), inspect (full tools including bash/MCP except edit and write; runs in parallel freely), or read (read, grep, find, ls only, no MCP). Use worktree: true for parallel writers in the same git repository (checks out HEAD without parent's uncommitted edits); continueFrom resumes in a kept worktree when available. Default placement is tab; only set placement (split, float, detached) when the user explicitly asks for that layout. Returns Rex session/block IDs so you can also inspect or arrange panes with the rex CLI.",
     parameters: LaunchInput,
     renderCall: renderSubagentCall,
     renderResult: renderSubagentResult,
     async execute(_id, input, signal, onUpdate, ctx) {
       context = ctx;
-      const handle = await launchSubagent({
-        input,
-        ctx,
-        entry: ENTRY,
-        events,
-        gate,
-        liveRuns,
-        reservedRepos,
-        signal,
-        onChange: (run) => {
+      let pendingId: string | undefined;
+      let handle: ActiveRun;
+      try {
+        handle = await launchSubagent({
+          input,
+          ctx,
+          entry: ENTRY,
+          events,
+          gate,
+          liveRuns,
+          reservedRepos,
+          signal,
+          onStage: (info) => {
+            pendingId = info.id;
+            pendingRuns.set(info.id, info);
+            updateWidget();
+            onUpdate?.({
+              content: [{ type: "text", text: info.stage }],
+              details: { runId: info.id, label: info.label, status: "queued" },
+            });
+          },
+          onChange: (run) => {
+            if (pendingId) {
+              pendingRuns.delete(pendingId);
+              pendingId = undefined;
+            }
+            updateWidget();
+            onUpdate?.({
+              content: [{ type: "text", text: statusLine(run) }],
+              details: { runId: run.id, label: run.label, status: run.status },
+            });
+          },
+          onWaiting: notifyWaiting,
+        });
+      } finally {
+        if (pendingId) {
+          pendingRuns.delete(pendingId);
           updateWidget();
-          onUpdate?.({
-            content: [{ type: "text", text: statusLine(run) }],
-            details: { runId: run.id, label: run.label, status: run.status },
-          });
-        },
-        onWaiting: notifyWaiting,
-      });
+        }
+      }
 
       const mode: SubagentToolDetails["mode"] = handle.run.worktree
         ? "worktree"
@@ -533,15 +745,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
       if (handle.run.background) {
         void handle.done.then(
-          () => scheduleDelivery(),
+          () => {
+            if (!suppressedDeliveries.has(handle.run.id)) scheduleDelivery();
+          },
           () => undefined,
         );
         const rexInfo = handle.run.rex
           ? ` (Rex session=${handle.run.rex.sessionId} block=${handle.run.rex.blockId})`
           : "";
         const wtInfo = handle.run.worktree
-          ? ` in worktree ${handle.run.worktree.path} (${handle.run.worktree.branch})`
-          : "";
+          ? ` in worktree ${handle.run.worktree.path} (${handle.run.worktree.branch})${handle.run.worktree.cwdNote ? ` [${handle.run.worktree.cwdNote}]` : ""}`
+          : handle.run.continuedWorktree
+            ? ` in kept worktree ${handle.run.continuedWorktree.path} (${handle.run.continuedWorktree.branch})`
+            : "";
         return {
           content: [
             {
@@ -585,6 +801,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     description:
       "Inspect or manage this session's subagents: list (shows status, worktree, and Rex IDs), wait (blocks until named runs finish or timeoutSeconds elapses), or cancel (stops a running subagent unless taken over by the user).",
     parameters: ControlInput,
+    renderCall: renderControlCall,
+    renderResult: renderControlResult,
     async execute(_id, input, signal, _onUpdate, ctx) {
       const sessionId = ctx.sessionManager.getSessionId();
       const owned = (await listRuns()).filter((r) => r.parentSessionId === sessionId);
@@ -604,7 +822,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         }));
         return {
           content: [{ type: "text" as const, text: JSON.stringify({ runs: summary }, null, 2) }],
-          details: undefined,
+          details: {
+            operation: "list" as const,
+            runs: summary.map((r) => ({ runId: r.runId, label: r.label, status: r.status })),
+          },
         };
       }
 
@@ -613,7 +834,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         if (!target) {
           return {
             content: [{ type: "text" as const, text: "cancel refused: unknown runId" }],
-            details: undefined,
+            details: { operation: "cancel" as const },
           };
         }
         const active = liveRuns.get(target.id);
@@ -622,22 +843,26 @@ export default async function (pi: ExtensionAPI): Promise<void> {
             content: [
               { type: "text" as const, text: `Run ${target.id} is already ${target.status}` },
             ],
-            details: undefined,
+            details: {
+              operation: "cancel" as const,
+              outcome: target.status,
+              label: target.label,
+            },
           };
         }
+        suppressedDeliveries.add(target.id);
         const outcome = await active.cancel();
         updateWidget();
+        const dismissed = outcome === "cancelled" || outcome === "taken_over";
+        if (!dismissed) suppressedDeliveries.delete(target.id);
         return {
-          content: [
-            {
-              type: "text" as const,
-              text:
-                outcome === "taken_over"
-                  ? `Run ${target.id} was taken over by the user and left running.`
-                  : `Cancelled run ${target.id} (${target.label}).`,
-            },
-          ],
-          details: undefined,
+          content: [{ type: "text" as const, text: formatCancelOutcome(target, outcome).text }],
+          details: {
+            operation: "cancel" as const,
+            outcome,
+            label: target.label,
+            ...(dismissed ? { runIds: [target.id] } : {}),
+          },
         };
       }
 
@@ -652,7 +877,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
               text: `wait refused: invalid runIds${unknown.length ? ` (${unknown.join(", ")})` : ""}`,
             },
           ],
-          details: { runIds: [] },
+          details: { operation: "wait" as const, runIds: [] },
         };
       }
 
@@ -672,7 +897,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           } catch (error) {
             return {
               content: [{ type: "text" as const, text: `wait error: ${errorText(error)}` }],
-              details: { runIds: [...doneItems.keys()] },
+              details: { operation: "wait" as const, runIds: [...doneItems.keys()] },
             };
           }
         }
@@ -683,15 +908,31 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       }
 
       const packed = packBatchResults(ids.flatMap((id) => doneItems.get(id) ?? []));
-      const pending = ids.filter((id) => !packed.runIds.includes(id));
-      const suffix = pending.length
-        ? `\n\nStill running: ${pending.join(", ")}. Their results will arrive automatically.`
-        : "";
+      const overflowed = ids.filter((id) => doneItems.has(id) && !packed.runIds.includes(id));
+      const stillRunning = ids.filter((id) => !doneItems.has(id));
+      const notes: string[] = [];
+      if (overflowed.length > 0) {
+        notes.push(
+          `Finished but omitted due to output limit: ${overflowed.join(", ")}. Their results will arrive automatically.`,
+        );
+        scheduleDelivery();
+      }
+      if (stillRunning.length > 0) {
+        notes.push(
+          `Still running: ${stillRunning.join(", ")}. Their results will arrive automatically.`,
+        );
+      }
+      const suffix = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
       return {
         content: [
           { type: "text" as const, text: (packed.content || "No runs finished yet.") + suffix },
         ],
-        details: { runIds: packed.runIds },
+        details: {
+          operation: "wait" as const,
+          runIds: packed.runIds,
+          ...(overflowed.length > 0 ? { overflowed } : {}),
+          ...(stillRunning.length > 0 ? { stillRunning } : {}),
+        },
       };
     },
   });

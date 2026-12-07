@@ -1,13 +1,20 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  ProjectTrustStore,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerReporter, TrustStatus } from "../src/reporter.ts";
 import { isTakenOver, readResult, writeRun, type RunRecord } from "../src/store.ts";
 
 let dir: string;
+let agentDir: string;
 let prevState: string | undefined;
+let prevAgentDir: string | undefined;
+let prevRunId: string | undefined;
 
 function sampleRun(id: string): RunRecord {
   return {
@@ -56,6 +63,7 @@ function fakePi() {
   const shutdown = vi.fn();
   const notify = vi.fn();
   const ctx = {
+    hasUI: true,
     model: { provider: "anthropic", id: "claude-sonnet-4-5" },
     sessionManager: {
       getSessionFile: () => "/tmp/child-session.jsonl",
@@ -79,14 +87,23 @@ function fakePi() {
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "pirs-rep-"));
+  agentDir = join(dir, "agent");
+  await mkdir(agentDir, { recursive: true });
   prevState = process.env.PI_SUBAGENTS_STATE_DIR;
-  process.env.PI_SUBAGENTS_STATE_DIR = dir;
+  prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  prevRunId = process.env.PI_SUBAGENTS_RUN_ID;
+  process.env.PI_SUBAGENTS_STATE_DIR = join(dir, "state");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
 });
 
 afterEach(async () => {
   vi.useRealTimers();
   if (prevState === undefined) delete process.env.PI_SUBAGENTS_STATE_DIR;
   else process.env.PI_SUBAGENTS_STATE_DIR = prevState;
+  if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  if (prevRunId === undefined) delete process.env.PI_SUBAGENTS_RUN_ID;
+  else process.env.PI_SUBAGENTS_RUN_ID = prevRunId;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -147,5 +164,91 @@ describe("reporter", () => {
     trust.end();
     expect(writes).toHaveLength(2);
     expect(writes[1]).toContain("state=idle:app=pi");
+  });
+
+  it("suppresses OSC 7501 project_trust alert for already-trusted or non-ask repos", async () => {
+    vi.useFakeTimers();
+    const project = join(dir, "trusted-project");
+    await mkdir(join(project, ".pi"), { recursive: true });
+    new ProjectTrustStore(agentDir).set(project, true);
+
+    const writes: string[] = [];
+    const run = sampleRun("dddddddddddddddddddd");
+    await writeRun(run);
+    const { pi, handlers, ctx } = fakePi();
+    registerReporter(pi, run, (seq) => writes.push(seq));
+
+    await handlers.get("project_trust")?.(
+      { type: "project_trust", cwd: project },
+      {
+        ...ctx,
+        hasUI: true,
+      },
+    );
+    vi.advanceTimersByTime(1000);
+    expect(writes).toEqual([]);
+
+    // Untrusted repo with hasUI: true still emits blocked after 500ms.
+    const untrusted = join(dir, "untrusted-project");
+    await mkdir(join(untrusted, ".pi"), { recursive: true });
+    await handlers.get("project_trust")?.(
+      { type: "project_trust", cwd: untrusted },
+      {
+        ...ctx,
+        hasUI: true,
+      },
+    );
+    vi.advanceTimersByTime(500);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain("state=blocked");
+
+    // Non-interactive (hasUI: false) or defaultProjectTrust: "always" never emits blocked.
+    await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+    await writeFile(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ defaultProjectTrust: "always" }),
+    );
+    await handlers.get("project_trust")?.(
+      { type: "project_trust", cwd: untrusted },
+      {
+        ...ctx,
+        hasUI: true,
+      },
+    );
+    vi.advanceTimersByTime(1000);
+    expect(writes).toHaveLength(2); // only the idle from session_start
+  });
+
+  it("detaches and clears PI_SUBAGENTS_RUN_ID on /new or /resume without reporting back", async () => {
+    for (const reason of ["new", "resume"] as const) {
+      const id = reason === "new" ? "eeeeeeeeeeeeeeeeeeee" : "ffffffffffffffffffff";
+      const run = sampleRun(id);
+      await writeRun(run);
+      process.env.PI_SUBAGENTS_RUN_ID = id;
+      const { pi, handlers, ctx, shutdown } = fakePi();
+      registerReporter(pi, run);
+
+      await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason }, ctx);
+      expect(process.env.PI_SUBAGENTS_RUN_ID).toBeUndefined();
+      expect(await isTakenOver(id)).toBe(true);
+
+      await handlers.get("agent_settled")?.({ type: "agent_settled", aborted: false }, ctx);
+      expect(await readResult(id)).toBeNull();
+      expect(shutdown).not.toHaveBeenCalled();
+    }
+
+    // /reload keeps reporting active.
+    const reloadId = "12121212121212121212";
+    const reloadRun = sampleRun(reloadId);
+    await writeRun(reloadRun);
+    process.env.PI_SUBAGENTS_RUN_ID = reloadId;
+    const { pi, handlers, ctx, shutdown } = fakePi();
+    registerReporter(pi, reloadRun);
+    await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx);
+    await handlers.get("session_start")?.({ type: "session_start", reason: "reload" }, ctx);
+    expect(process.env.PI_SUBAGENTS_RUN_ID).toBe(reloadId);
+    await handlers.get("agent_settled")?.({ type: "agent_settled", aborted: false }, ctx);
+    expect((await readResult(reloadId))?.outcome).toBe("completed");
+    expect(shutdown).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,6 +1,7 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   cleanupOldRuns,
@@ -87,7 +88,121 @@ describe("store", () => {
     });
 
     await writeFile(join(dir, "config.json"), JSON.stringify({ maxConcurrent: 0 }));
-    await expect(readConfig()).rejects.toThrow("Invalid subagent config");
+    await expect(readConfig()).rejects.toThrow(/\/maxConcurrent.*>= 1/);
+
+    await writeFile(join(dir, "config.json"), JSON.stringify({ maxConcurent: 2 }));
+    await expect(readConfig()).rejects.toThrow(/maxConcurent/);
+
+    await writeFile(join(dir, "config.json"), JSON.stringify({ placement: "popup" }));
+    await expect(readConfig()).rejects.toThrow(/\/placement/);
+  });
+
+  it("does not steal a lock whose owner has not written its PID yet", async () => {
+    const id = "33333333333333333333";
+    await writeRun(sampleRun({ id, status: "cancelled", finishedAt: 50 }));
+    const lock = join(runPaths(id).dir, ".write.lock");
+    await writeFile(lock, "");
+
+    const stale = writeRun(sampleRun({ id, status: "running", finishedAt: null }));
+    expect(
+      await Promise.race([stale.then(() => "settled"), delay(150).then(() => "waiting")]),
+    ).toBe("waiting");
+
+    await rm(lock);
+    await stale;
+    expect((await readRun(id)).status).toBe("cancelled");
+  });
+
+  it("reclaims an unreadable lock left behind by a crashed writer", async () => {
+    const id = "44444444444444444444";
+    await writeRun(sampleRun({ id, status: "running" }));
+    const lock = join(runPaths(id).dir, ".write.lock");
+    await writeFile(lock, "");
+    await utimes(lock, new Date(0), new Date(0));
+
+    await writeRun(sampleRun({ id, status: "completed", finishedAt: 60 }));
+    expect((await readRun(id)).status).toBe("completed");
+  });
+
+  it("keeps the first terminal status and its record when a stale copy is written again", async () => {
+    const id = "0123456789abcdef0123";
+    const watcher = sampleRun({
+      id,
+      status: "running",
+      diagnostic: "from watcher",
+      sessionFile: "/tmp/watcher.jsonl",
+      worktree: {
+        path: "/tmp/worker",
+        branch: "subagent/stale",
+        base: "base-sha",
+        repository: "/tmp/repo",
+      },
+    });
+    const ended = sampleRun({
+      id,
+      status: "cancelled",
+      finishedAt: 50,
+      diagnostic: "cancelled by parent",
+      sessionFile: "/tmp/ended.jsonl",
+      worktree: {
+        path: "/tmp/worker",
+        branch: "subagent/ended",
+        base: "base-sha",
+        repository: "/tmp/repo",
+        diffStat: " 1 file changed, 2 insertions(+)",
+        removedAt: 60,
+      },
+      waiting: { kind: "permission", title: "Project trust", since: 10 },
+    });
+    await writeRun(watcher);
+    await writeRun(ended);
+    const endedDisk = await readRun(id);
+    expect(endedDisk.status).toBe("cancelled");
+    expect(endedDisk.finishedAt).toBe(50);
+    expect(endedDisk.waiting).toBeNull();
+
+    await writeRun(watcher);
+    const disk = await readRun(id);
+    expect(disk.status).toBe("cancelled");
+    expect(disk.finishedAt).toBe(50);
+    expect(disk.waiting).toBeNull();
+    expect(disk.sessionFile).toBe("/tmp/ended.jsonl");
+    expect(disk.diagnostic).toBe("cancelled by parent");
+    expect(disk.worktree).toEqual(ended.worktree);
+
+    await writeRun(
+      sampleRun({
+        id,
+        status: "failed",
+        finishedAt: 80,
+        diagnostic: "SIGTERM shutdown",
+        sessionFile: "/tmp/late.jsonl",
+      }),
+    );
+    const kept = await readRun(id);
+    expect(kept.status).toBe("cancelled");
+    expect(kept.finishedAt).toBe(50);
+    expect(kept.waiting).toBeNull();
+    expect(kept.sessionFile).toBe("/tmp/ended.jsonl");
+    expect(kept.diagnostic).toBe("cancelled by parent");
+    expect(kept.worktree).toEqual(ended.worktree);
+  });
+
+  it("still applies a non-terminal update, including waiting", async () => {
+    const id = "abcdefabcdefabcdefab";
+    await writeRun(sampleRun({ id, status: "queued", rex: null }));
+    await writeRun(
+      sampleRun({
+        id,
+        status: "running",
+        rex: { sessionId: "session:p", windowId: null, blockId: "block:1" },
+        waiting: { kind: "input", title: "Ask", since: 4 },
+      }),
+    );
+    const disk = await readRun(id);
+    expect(disk.status).toBe("running");
+    expect(disk.rex?.blockId).toBe("block:1");
+    expect(disk.waiting?.title).toBe("Ask");
   });
 
   it("handles atomic takeover claims and respects existing results", async () => {

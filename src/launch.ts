@@ -41,11 +41,13 @@ import {
   writeRun,
   type ModelSettings,
   type ResultFile,
+  type RexLocation,
   type RunRecord,
 } from "./store.ts";
 import { createWorktree, findRepoRoot, finishWorktree } from "./worktree.ts";
 
 export const RESULTS_TYPE = "subagent-results";
+export const DISMISSED_TYPE = "subagent-dismissed";
 export const COALESCE_MS = 2_000;
 const INLINE_TASK_MAX_BYTES = 32_768;
 
@@ -71,7 +73,18 @@ export interface BranchNode {
   type: string;
   customType?: string;
   details?: unknown;
+  data?: unknown;
   message?: { role?: string; toolName?: string; details?: unknown };
+}
+
+export function sanitizeLabel(raw: string | undefined, fallback: string): string {
+  const clean = (raw ?? "")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  return clean || fallback;
 }
 
 export function resolveModelSettings(
@@ -140,8 +153,10 @@ export async function buildChildArgv(
   const paths = runPaths(run.id);
   const args = [
     piBin,
+    "--provider",
+    run.model.provider,
     "--model",
-    `${run.model.provider}/${run.model.model}`,
+    run.model.model,
     "--thinking",
     run.model.thinking,
     "--session-dir",
@@ -208,11 +223,41 @@ export function formatRunResult(run: RunRecord, result?: ResultFile | null): str
       );
       if (wt.diffStat) lines.push(`Diff stat:\n${wt.diffStat}`);
     }
+    if (wt.cwdNote) lines.push(`Note: ${wt.cwdNote}`);
+  } else if (run.continuedWorktree) {
+    lines.push(
+      `Continued worktree: ${run.continuedWorktree.path} (branch ${run.continuedWorktree.branch})`,
+    );
   }
   if (run.diagnostic) lines.push(`Diagnostic: ${run.diagnostic}`);
-  if (result?.reason) lines.push(`Reason: ${result.reason}`);
+  if (result?.reason && run.status !== "cancelled") lines.push(`Reason: ${result.reason}`);
   if (result?.assistantText) lines.push("", result.assistantText);
   return cappedText(lines.join("\n"));
+}
+
+export function formatCancelOutcome(
+  run: Pick<RunRecord, "id" | "label">,
+  outcome: RunRecord["status"],
+): { text: string; level: "info" | "warning" } {
+  if (outcome === "cancelled") {
+    return { text: `Cancelled run ${run.id} (${run.label}).`, level: "info" };
+  }
+  if (outcome === "taken_over") {
+    return {
+      text: `Run ${run.id} (${run.label}) was taken over by the user and left running.`,
+      level: "warning",
+    };
+  }
+  if (isTerminal(outcome)) {
+    return {
+      text: `Run ${run.id} (${run.label}) already finished with status ${outcome}.`,
+      level: "info",
+    };
+  }
+  return {
+    text: `Could not confirm cancellation of run ${run.id} (${run.label}); still ${outcome}.`,
+    level: "warning",
+  };
 }
 
 export interface BatchSummary {
@@ -256,6 +301,69 @@ export function packBatchResults(
   return { content: parts.join("\n\n---\n\n"), runIds, summaries };
 }
 
+export interface DeliveryGate {
+  run<T>(fn: (inflight: Set<string>) => Promise<T>): Promise<T>;
+}
+
+/**
+ * Background delivery bookkeeping. The in-flight set exists only inside `run`,
+ * so a clear cannot land between marking a run and sending it.
+ */
+export function createDeliveryGate(): DeliveryGate {
+  const inflight = new Set<string>();
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    run(fn) {
+      const next = tail.then(
+        () => fn(inflight),
+        () => fn(inflight),
+      );
+      tail = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    },
+  };
+}
+
+export interface DeliveryBatch {
+  content: string;
+  runIds: string[];
+  summaries: BatchSummary[];
+  hasMore: boolean;
+}
+
+/** Drains ready batches inside one gate callback so marking, sending, and any clear stay ordered. */
+export function createPendingDeliverer<TContext>(options: {
+  gate: DeliveryGate;
+  collect: (ctx: TContext, inflight: Set<string>) => Promise<DeliveryBatch | null>;
+  send: (ctx: TContext, batch: DeliveryBatch, triggerTurn: boolean) => void | Promise<void>;
+  schedule: () => void;
+}): (ctx: TContext, triggerTurn: boolean, options?: { clearInflight?: boolean }) => Promise<void> {
+  return async (ctx, triggerTurn, deliveryOptions) => {
+    await options.gate.run(async (inflight) => {
+      if (deliveryOptions?.clearInflight) inflight.clear();
+      for (;;) {
+        const batch = await options.collect(ctx, inflight);
+        if (!batch) return;
+        try {
+          const sent = options.send(ctx, batch, triggerTurn);
+          if (sent) await sent;
+        } catch (error) {
+          for (const id of batch.runIds) inflight.delete(id);
+          throw error;
+        }
+        if (triggerTurn) {
+          if (batch.hasMore) options.schedule();
+          return;
+        }
+        if (!batch.hasMore) return;
+      }
+    });
+  };
+}
+
 export function deliveredRunIds(branch: readonly BranchNode[]): Set<string> {
   const ids = new Set<string>();
   const addFrom = (details: unknown) => {
@@ -267,6 +375,9 @@ export function deliveredRunIds(branch: readonly BranchNode[]): Set<string> {
   for (const entry of branch) {
     if (entry.type === "custom_message" && entry.customType === RESULTS_TYPE) {
       addFrom(entry.details);
+    }
+    if (entry.type === "custom" && entry.customType === DISMISSED_TYPE) {
+      addFrom(entry.data);
     }
     if (entry.message?.role === "toolResult" && entry.message.toolName === "subagent_control") {
       addFrom(entry.message.details);
@@ -309,9 +420,14 @@ export class ConcurrencyGate {
     return this.makeRelease();
   }
 
-  async acquire(maxConcurrent: number, signal?: AbortSignal): Promise<() => void> {
+  async acquire(
+    maxConcurrent: number,
+    signal?: AbortSignal,
+    onWait?: () => void,
+  ): Promise<() => void> {
     if (signal?.aborted) throw new Error("Aborted before launch");
     if (this.active < maxConcurrent) return this.holdExisting();
+    onWait?.();
     await new Promise<void>((resolve, reject) => {
       const waiter = {
         max: maxConcurrent,
@@ -350,10 +466,63 @@ export interface ActiveRun {
   detach: () => void;
 }
 
+function signalProcessGroup(pid: number, sig: NodeJS.Signals): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(-pid, sig);
+    return true;
+  } catch {
+    try {
+      process.kill(pid, sig);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function waitForExit(
+  location: RexLocation,
+  timeoutMs: number,
+  intervalMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if ((await observeProcess(location)).process.state === "exited") return true;
+    await delay(intervalMs);
+  }
+  return (await observeProcess(location)).process.state === "exited";
+}
+
+export async function terminateRexPane(location: RexLocation, keepOpen: boolean): Promise<boolean> {
+  const obs = await observeProcess(location);
+  if (obs.process.state === "live" && obs.process.pid) {
+    if (signalProcessGroup(obs.process.pid, "SIGTERM")) {
+      const exited = await waitForExit(location, 5_000, 200);
+      if (!exited && signalProcessGroup(obs.process.pid, "SIGKILL")) {
+        await waitForExit(location, 2_000, 100);
+      }
+    }
+  }
+  if (!keepOpen && obs.location) {
+    await closeBlock(obs.location).catch(() => undefined);
+  }
+  return (await observeProcess(location)).process.state === "exited";
+}
+
 /**
  * Prepares a run record, creates optional worktree, spawns Pi in Rex, and returns
  * a handle that resolves when the subagent completes, is taken over, or is cancelled.
  */
+export interface LaunchStageInfo {
+  id: string;
+  label: string;
+  access: RunRecord["access"];
+  worktree: boolean;
+  stage: string;
+  createdAt: number;
+}
+
 export async function launchSubagent(options: {
   input: LaunchInput;
   ctx: ExtensionContext;
@@ -363,37 +532,63 @@ export async function launchSubagent(options: {
   liveRuns: Map<string, ActiveRun>;
   reservedRepos: Map<string, { id: string; label: string }>;
   signal?: AbortSignal;
+  onStage?: (info: LaunchStageInfo) => void;
   onChange?: (run: RunRecord) => void;
   onWaiting?: (run: RunRecord) => void;
 }): Promise<ActiveRun> {
-  const { input, ctx, entry, events, gate, liveRuns, reservedRepos, signal, onChange, onWaiting } =
-    options;
+  const {
+    input,
+    ctx,
+    entry,
+    events,
+    gate,
+    liveRuns,
+    reservedRepos,
+    signal,
+    onStage,
+    onChange,
+    onWaiting,
+  } = options;
   if (!input.task.trim()) throw new Error("Subagent task must not be empty");
-  const sessionId = process.env.REX_SESSION;
-  if (!sessionId) throw new Error("REX_SESSION is not set; start Pi inside Rex to use subagents");
 
-  await requireLocalRex();
+  const rex = await requireLocalRex();
   const config = await readConfig();
   const parentModel: ModelSettings | undefined = ctx.model
     ? { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? "off" }
     : undefined;
   const model = resolveModelSettings(parentModel, input, (p, id) => ctx.modelRegistry.find(p, id));
-  const requestedCwd = await resolveWorkingDir(ctx.cwd, input.cwd);
-  const baseRepo = await findRepoRoot(requestedCwd);
+  let requestedCwd = await resolveWorkingDir(ctx.cwd, input.cwd);
+  let baseRepo = await findRepoRoot(requestedCwd);
   const runAccess = input.access ?? "write";
 
   let continueSessionFile: string | undefined;
+  let continuedWorktree: RunRecord["continuedWorktree"];
   if (input.continueFrom) {
     const prev = await readRun(input.continueFrom);
     if (!isTerminal(prev.status)) throw new Error(`Run ${prev.id} is still running`);
     const prevResult = await readResult(prev.id);
     const sessionFile = prevResult?.sessionFile ?? prev.sessionFile;
     if (!sessionFile) throw new Error(`Run ${prev.id} has no saved session to continue from`);
+    try {
+      await access(sessionFile, constants.R_OK);
+      if (!(await stat(sessionFile)).isFile()) throw new Error("Not a file");
+    } catch {
+      throw new Error(`Session file for run ${prev.id} does not exist on disk: ${sessionFile}`);
+    }
     continueSessionFile = sessionFile;
+    if (prev.worktree && prev.worktree.removedAt === undefined && !input.cwd && !input.worktree) {
+      const wtStat = await stat(prev.worktree.path).catch(() => null);
+      if (wtStat?.isDirectory()) {
+        requestedCwd = await realpath(prev.worktree.path);
+        baseRepo = await findRepoRoot(requestedCwd);
+        continuedWorktree = { path: prev.worktree.path, branch: prev.worktree.branch };
+      }
+    }
   }
 
   const id = randomBytes(10).toString("hex");
-  const label = input.label?.trim() || `sub-${id.slice(0, 6)}`;
+  const label = sanitizeLabel(input.label, `sub-${id.slice(0, 6)}`);
+  const createdAt = Date.now();
   const placement = input.placement ?? config.placement;
   const keepOpen = config.keepOpen;
 
@@ -424,6 +619,14 @@ export async function launchSubagent(options: {
   try {
     if (input.worktree) {
       if (!baseRepo) throw new Error(`worktree: true requires a git repository (${requestedCwd})`);
+      onStage?.({
+        id,
+        label,
+        access: runAccess,
+        worktree: true,
+        stage: "creating worktree…",
+        createdAt,
+      });
       const created = await createWorktree(baseRepo, requestedCwd, label, id);
       worktree = created.worktree;
       effectiveCwd = created.cwd;
@@ -448,41 +651,58 @@ export async function launchSubagent(options: {
       keepOpen,
       model,
       continueFrom: input.continueFrom ?? null,
+      ...(continuedWorktree ? { continuedWorktree } : {}),
       ...(worktree ? { worktree } : {}),
       rex: null,
       status: "queued",
       waiting: null,
       sessionFile: null,
       diagnostic: null,
-      createdAt: Date.now(),
+      createdAt,
       finishedAt: null,
     };
     await writeRun(run);
 
-    releaseSlot = await gate.acquire(config.maxConcurrent, signal);
+    releaseSlot = await gate.acquire(config.maxConcurrent, signal, () => {
+      onStage?.({
+        id,
+        label,
+        access: runAccess,
+        worktree: input.worktree === true,
+        stage: "queued…",
+        createdAt,
+      });
+    });
     if (signal?.aborted) throw new Error("Aborted before launch");
 
     const argv = await buildChildArgv(run, entry, input.task, continueSessionFile);
     run.rex = await openPane({
-      sessionId,
-      parentBlockId: process.env.REX_BLOCK,
+      sessionId: rex.sessionId,
+      parentBlockId: rex.blockId ?? process.env.REX_BLOCK,
       label,
       cwd: effectiveCwd,
       placement,
       keepOpen,
       argv,
     });
+    if (signal?.aborted) throw new Error("Aborted during launch");
     run.status = "running";
     await writeRun(run);
   } catch (error) {
     releaseSlot?.();
     releaseRepo();
     if (run) {
-      if (run.worktree) run.worktree = await finishWorktree(run.worktree);
+      let stopped = true;
+      if (run.rex) {
+        stopped = await terminateRexPane(run.rex, false).catch(() => false);
+      }
+      if (run.worktree && stopped) {
+        run.worktree = await finishWorktree(run.worktree);
+      }
       run.status = signal?.aborted ? "cancelled" : "failed";
       run.diagnostic = errorText(error);
       run.finishedAt = Date.now();
-      await writeRun(run);
+      await writeRun(run).catch(() => undefined);
     } else if (worktree) {
       await finishWorktree(worktree);
     }
@@ -529,12 +749,9 @@ export function attachToRun(options: {
   const paths = runPaths(run.id);
   let watcher: FSWatcher | undefined;
   let fallbackTimer: ReturnType<typeof setInterval> | undefined;
-  // Chain per-run writes so a late program_status write can never overwrite terminal run.json.
-  let writeChain: Promise<void> = Promise.resolve();
   const persistRun = (swallow = true): Promise<void> => {
-    const next = writeChain.then(() => writeRun(run));
-    writeChain = next.catch(() => undefined);
-    return swallow ? writeChain : next;
+    const pending = writeRun(run);
+    return swallow ? pending.catch(() => undefined) : pending;
   };
 
   const cleanup = () => {
@@ -567,7 +784,17 @@ export function attachToRun(options: {
     finished = true;
     cleanup();
     try {
-      const result = forced?.result !== undefined ? forced.result : await readResult(run.id);
+      let result: ResultFile | null = null;
+      let resultError: unknown;
+      if (forced?.result !== undefined) {
+        result = forced.result;
+      } else {
+        try {
+          result = await readResult(run.id);
+        } catch (error) {
+          resultError = error;
+        }
+      }
       const taken = await isTakenOver(run.id);
       run.waiting = null;
 
@@ -583,6 +810,9 @@ export function attachToRun(options: {
       } else if (forced) {
         run.status = forced.status;
         if (forced.diagnostic) run.diagnostic = forced.diagnostic;
+      } else if (resultError) {
+        run.status = "failed";
+        run.diagnostic = `Corrupt result.json: ${errorText(resultError)}`;
       } else if (result) {
         run.status = result.outcome;
       } else {
@@ -620,7 +850,17 @@ export function attachToRun(options: {
           await finalize({ status: "taken_over", result: null });
           return;
         }
-        const result = await readResult(run.id);
+        let result: ResultFile | null = null;
+        try {
+          result = await readResult(run.id);
+        } catch (error) {
+          await finalize({
+            status: "failed",
+            result: null,
+            diagnostic: `Corrupt result.json: ${errorText(error)}`,
+          });
+          return;
+        }
         if (result) {
           if (run.rex) {
             const deadline = Date.now() + 3_000;
@@ -691,47 +931,28 @@ export function attachToRun(options: {
         await finalize({ status: "taken_over", result: null });
         return "taken_over";
       }
+      const existing = await readResult(run.id).catch(() => null);
+      if (existing?.outcome === "completed") {
+        if (run.rex) await waitForExit(run.rex, 3_000, 150);
+        await finalize({ status: existing.outcome, result: existing });
+        return run.status;
+      }
       cancelled = true;
       if (run.rex) {
-        const obs = await observeProcess(run.rex);
-        if (obs.process.state === "live" && obs.process.pid) {
-          let signalled = false;
-          try {
-            process.kill(obs.process.pid, "SIGTERM");
-            signalled = true;
-          } catch {
-            // Process already exited.
-          }
-          if (signalled) {
-            let exited = false;
-            const deadline = Date.now() + 5_000;
-            while (Date.now() < deadline) {
-              if ((await observeProcess(run.rex)).process.state === "exited") {
-                exited = true;
-                break;
-              }
-              await delay(200);
-            }
-            if (!exited) {
-              try {
-                process.kill(obs.process.pid, "SIGKILL");
-              } catch {
-                // Already exited.
-              }
-            }
-          }
-        }
-        if (!run.keepOpen && obs.location) {
-          await closeBlock(obs.location).catch(() => undefined);
-        }
-        const after = await observeProcess(run.rex);
-        if (after.process.state !== "exited") {
+        const stopped = await terminateRexPane(run.rex, run.keepOpen);
+        if (!stopped) {
           // Rex couldn't confirm process exit (e.g. unreachable with keepOpen: true); keep reservation
           // and allow retrying cancel instead of pretending the writer stopped.
           cancelled = false;
           cancelPromise = undefined;
           return run.status;
         }
+      }
+      const raced = await readResult(run.id).catch(() => null);
+      if (raced?.outcome === "completed") {
+        cancelled = false;
+        await finalize({ status: raced.outcome, result: raced });
+        return run.status;
       }
       await finalize({ status: "cancelled", result: null });
       return run.status;

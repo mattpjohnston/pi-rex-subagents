@@ -14,7 +14,7 @@ Each subagent opens quietly as an unfocused Rex tab in your current session. You
 
 ## Requirements
 
-- Pi 1.5.0+ running inside a local Rex terminal (`REX_SESSION` set).
+- Pi 1.5.0+ running inside a local Rex terminal (detected via `rex whoami --json`, with `REX_BLOCK` used as fallback anchor for `split`/`float`).
 - `git` (optional, required for `worktree: true`).
 
 ## Tools
@@ -26,11 +26,11 @@ Each subagent opens quietly as an unfocused Rex tab in your current session. You
 | `task`                          | Complete, standalone task prompt (required).                                                                                                                                                                               |
 | `label`                         | Display name for the Rex tab.                                                                                                                                                                                              |
 | `cwd`                           | Working directory (defaults to parent's).                                                                                                                                                                                  |
-| `worktree`                      | Create an isolated git worktree at `<repo>.worktrees/<label>-<id>` on branch `subagent/<label>-<id>`.                                                                                                                      |
+| `worktree`                      | Create an isolated git worktree at `<repo>.worktrees/<label>-<id>` on branch `subagent/<label>-<id>` from `HEAD` (without parent uncommitted edits).                                                                       |
 | `access`                        | `"write"` (default, full tools), `"inspect"` (full tools including bash/MCP except `edit`/`write`; runs in parallel freely), or `"read"` (`read,grep,find,ls` only, `--no-mcp`; keeps extensions/custom providers loaded). |
 | `background`                    | Return immediately so you can keep chatting while a long task runs; finished results arrive cleanly in-loop or coalesced when idle.                                                                                        |
 | `placement`                     | Optional `"tab"` (default), `"split"`, `"float"`, or `"detached"` — only set when you explicitly ask for that layout (always closes on exit).                                                                              |
-| `continueFrom`                  | Fork a previous finished run's saved session (`--fork`).                                                                                                                                                                   |
+| `continueFrom`                  | Fork a previous finished run's saved session (`--fork`), resuming inside its kept worktree when present.                                                                                                                   |
 | `provider`, `model`, `thinking` | Optional overrides (defaults inherited from parent).                                                                                                                                                                       |
 
 ### `subagent_control`
@@ -51,7 +51,7 @@ Each subagent opens quietly as an unfocused Rex tab in your current session. You
 
 ## Rex key binding
 
-`rex/next_waiting.lua` uses Rex's native `program_status` (no filesystem scraping) to jump to the oldest blocked terminal in any session:
+`rex/next_waiting.lua` uses Rex's native `program_status` (no filesystem scraping) to jump to the oldest blocked terminal in any session, and cycles to the next waiting terminal if you're already on the oldest one:
 
 ```lua
 dofile("/path/to/pi-rex-subagents/rex/next_waiting.lua")

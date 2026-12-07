@@ -36,6 +36,17 @@ const RexEventSchema = Type.Object({
 /** Right-half floating pane over the parent's tab. */
 const FLOAT_BOUNDS = [0.5, 0.04, 0.49, 0.92];
 
+/**
+ * `--shell none` does not inherit PATH. CLI panes pass `--env PATH`;
+ * `session.new_layer` passes the non-empty segments as `path_prepend`.
+ */
+function childPath(): { args: string[]; prepend: string[] } {
+  const path = process.env.PATH;
+  const prepend = (path ?? "").split(delimiter).filter(Boolean);
+  // Empty segments mean the current directory, so only an unset/empty PATH omits the flag.
+  return { args: path ? ["--env", "PATH"] : [], prepend };
+}
+
 function asObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Expected JSON object from Rex");
@@ -72,11 +83,25 @@ export async function rexJson(args: string[]): Promise<Record<string, unknown>> 
   return asObject(JSON.parse(reply.stdout));
 }
 
-export async function requireLocalRex(): Promise<void> {
+export interface RexWhoami {
+  sessionId: string;
+  windowId: string | null;
+  blockId: string | null;
+}
+
+export async function requireLocalRex(): Promise<RexWhoami> {
   const who = await rexJson(["whoami", "--json"]);
   if (typeof who.endpoint !== "string" || !who.endpoint.startsWith("unix:")) {
     throw new Error("pi-rex-subagents requires a local Rex server");
   }
+  if (typeof who.session_id !== "string" || who.session_id.length === 0) {
+    throw new Error("Not running inside a Rex session; start Pi inside Rex to use subagents");
+  }
+  return {
+    sessionId: who.session_id,
+    windowId: typeof who.window_id === "string" ? who.window_id : null,
+    blockId: typeof who.block_id === "string" ? who.block_id : null,
+  };
 }
 
 export async function locateBlock(
@@ -120,7 +145,8 @@ export async function openPane(options: {
   const { sessionId, parentBlockId, label, cwd, placement, keepOpen, argv } = options;
 
   if (placement === "split") {
-    if (!parentBlockId) throw new Error("split placement requires REX_BLOCK");
+    if (!parentBlockId) throw new Error("split placement requires a Rex parent block ID");
+    const path = childPath();
     const args = [
       "split",
       "-s",
@@ -136,6 +162,7 @@ export async function openPane(options: {
       ...(keepOpen ? ["--keep-open"] : []),
       "--shell",
       "none",
+      ...path.args,
       "--json",
       "--",
       ...argv,
@@ -148,7 +175,8 @@ export async function openPane(options: {
   }
 
   if (placement === "float") {
-    if (!parentBlockId) throw new Error("float placement requires REX_BLOCK");
+    if (!parentBlockId) throw new Error("float placement requires a Rex parent block ID");
+    const path = childPath();
     const parent = await locateBlock(parentBlockId, sessionId);
     if (!parent?.windowId) throw new Error("Parent pane is not inside a Rex window");
     const reply = await rexJson([
@@ -169,8 +197,7 @@ export async function openPane(options: {
               command: argv,
               cwd,
               exit: { on_completion: !keepOpen },
-              // session.new_layer doesn't inherit PATH like rex window new does.
-              path_prepend: (process.env.PATH ?? "").split(delimiter).filter(Boolean),
+              path_prepend: path.prepend,
             },
           },
         },
@@ -182,6 +209,7 @@ export async function openPane(options: {
   }
 
   const safeLabel = label.startsWith("-") ? ` ${label}` : label;
+  const path = childPath();
   const reply = await rexJson([
     "window",
     "new",
@@ -194,6 +222,7 @@ export async function openPane(options: {
     ...(keepOpen ? ["--keep-open"] : []),
     "--shell",
     "none",
+    ...path.args,
     "--json",
     "--",
     ...argv,
@@ -224,35 +253,68 @@ export async function openPane(options: {
   }
 }
 
+export async function listAllBlockLocations(): Promise<Map<string, RexLocation> | null> {
+  try {
+    const listed = await rexJson(["ls", "--json"]);
+    if (!Array.isArray(listed.sessions)) return new Map();
+    const blocks = new Map<string, RexLocation>();
+    for (const entry of listed.sessions) {
+      const sessionId = asObject(entry).session_id;
+      if (typeof sessionId !== "string") continue;
+      const reply = await rexJson([
+        "api",
+        "call",
+        "session.list_blocks",
+        JSON.stringify({ session_id: sessionId }),
+      ]);
+      if (!Array.isArray(reply.blocks)) continue;
+      for (const rawBlock of reply.blocks) {
+        const block = asObject(rawBlock);
+        if (typeof block.block_id !== "string") continue;
+        const windowId = typeof block.window_id === "string" ? block.window_id : null;
+        blocks.set(block.block_id, { sessionId, windowId, blockId: block.block_id });
+      }
+    }
+    return blocks;
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectProcessAt(location: RexLocation): Promise<ProcessStatus> {
+  try {
+    const reply = await rexCommand([
+      "block",
+      "call",
+      "-s",
+      location.sessionId,
+      "-b",
+      location.blockId,
+      "process",
+    ]);
+    if (reply.code !== 0) return { state: "unknown" };
+    const data = asObject(JSON.parse(reply.stdout));
+    if (data.last_exit && typeof data.last_exit === "object") {
+      const code = asObject(data.last_exit).exit_code;
+      return { state: "exited", code: typeof code === "number" ? code : null };
+    }
+    if (data.child && typeof data.child === "object") {
+      const pid = asObject(data.child).pid;
+      if (typeof pid === "number") return { state: "live", pid };
+    }
+    return { state: "unknown" };
+  } catch {
+    return { state: "unknown" };
+  }
+}
+
 export async function observeProcess(
   location: RexLocation,
 ): Promise<{ location: RexLocation | null; process: ProcessStatus }> {
   try {
     const current = await locateBlock(location.blockId, location.sessionId);
     if (!current) return { location: null, process: { state: "exited", code: null } };
-    const reply = await rexCommand([
-      "block",
-      "call",
-      "-s",
-      current.sessionId,
-      "-b",
-      current.blockId,
-      "process",
-    ]);
-    if (reply.code !== 0) return { location: current, process: { state: "unknown" } };
-    const data = asObject(JSON.parse(reply.stdout));
-    if (data.last_exit && typeof data.last_exit === "object") {
-      const code = asObject(data.last_exit).exit_code;
-      return {
-        location: current,
-        process: { state: "exited", code: typeof code === "number" ? code : null },
-      };
-    }
-    if (data.child && typeof data.child === "object") {
-      const pid = asObject(data.child).pid;
-      if (typeof pid === "number") return { location: current, process: { state: "live", pid } };
-    }
-    return { location: current, process: { state: "unknown" } };
+    return { location: current, process: await inspectProcessAt(current) };
   } catch {
     return { location, process: { state: "unknown" } };
   }

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { WorktreeInfo } from "./store.ts";
 
@@ -78,12 +78,26 @@ export async function createWorktree(
   const container = worktreeContainer(mainRoot);
   const path = join(container, name);
   const branch = `subagent/${name}`;
-  const base = await git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+  let base: string;
+  try {
+    base = await git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+  } catch {
+    throw new Error(
+      `worktree: true requires at least one commit in ${repoRoot} (HEAD is unborn; create an initial commit first or run without worktree: true)`,
+    );
+  }
   await mkdir(container, { recursive: true });
   await git(repoRoot, ["worktree", "add", "-q", "-b", branch, path, base]);
+  const rel = relative(repoRoot, cwd);
+  const desiredCwd = rel ? join(path, rel) : path;
+  const desiredStat = await stat(desiredCwd).catch(() => null);
+  const effectiveCwd = desiredStat?.isDirectory() ? desiredCwd : path;
+  const cwdNote = desiredStat?.isDirectory()
+    ? undefined
+    : `Requested subdirectory "${rel}" is untracked and absent at HEAD; started at worktree root`;
   return {
-    worktree: { path, branch, base, repository: mainRoot },
-    cwd: join(path, relative(repoRoot, cwd)),
+    worktree: { path, branch, base, repository: mainRoot, ...(cwdNote ? { cwdNote } : {}) },
+    cwd: effectiveCwd,
   };
 }
 
@@ -96,8 +110,10 @@ export async function finishWorktree(worktree: WorktreeInfo): Promise<WorktreeIn
   try {
     const dirty = await git(worktree.path, ["status", "--porcelain", "--untracked-files=all"]);
     const tip = await git(worktree.path, ["rev-parse", "HEAD"]);
+    const shortTip = tip.slice(0, 12);
     const currentBranch = await git(worktree.path, ["branch", "--show-current"]).catch(() => "");
-    const activeBranch = currentBranch || worktree.branch;
+    const isDetached = !currentBranch;
+    const branchLabel = isDetached ? `detached@${shortTip}` : currentBranch;
     const trackedStat = await git(worktree.path, ["diff", "--stat", worktree.base]).catch(() => "");
     const rawStat = [trackedStat, dirty].filter(Boolean).join("\n");
     const diffStat = rawStat ? capStat(rawStat) : "";
@@ -105,9 +121,11 @@ export async function finishWorktree(worktree: WorktreeInfo): Promise<WorktreeIn
     if (dirty) {
       return {
         ...worktree,
-        branch: activeBranch,
+        branch: branchLabel,
         ...(diffStat ? { diffStat } : {}),
-        keptReason: "uncommitted changes",
+        keptReason: isDetached
+          ? `uncommitted changes (detached HEAD at ${shortTip})`
+          : "uncommitted changes",
       };
     }
 
@@ -127,16 +145,18 @@ export async function finishWorktree(worktree: WorktreeInfo): Promise<WorktreeIn
       return holders.length > 0;
     };
 
-    if (
-      !(await isHeldElsewhere(tip, [`refs/heads/${worktree.branch}`, `refs/heads/${activeBranch}`]))
-    ) {
+    const headExcludes = isDetached
+      ? [`refs/heads/${worktree.branch}`]
+      : [`refs/heads/${worktree.branch}`, `refs/heads/${currentBranch}`];
+    if (!(await isHeldElsewhere(tip, headExcludes))) {
       return {
         ...worktree,
-        branch: activeBranch,
+        branch: branchLabel,
         ...(diffStat ? { diffStat } : {}),
-        keptReason:
-          activeBranch !== worktree.branch
-            ? `unmerged commits on branch ${activeBranch}`
+        keptReason: isDetached
+          ? `unmerged commits on detached HEAD (${shortTip})`
+          : currentBranch !== worktree.branch
+            ? `unmerged commits on branch ${currentBranch}`
             : "unmerged commits on branch",
       };
     }
@@ -148,17 +168,23 @@ export async function finishWorktree(worktree: WorktreeInfo): Promise<WorktreeIn
       `refs/heads/${worktree.branch}`,
     ]).catch(() => "");
     if (origTip && !(await isHeldElsewhere(origTip, [`refs/heads/${worktree.branch}`]))) {
+      const branchStat = await git(worktree.repository, [
+        "diff",
+        "--stat",
+        `${worktree.base}..refs/heads/${worktree.branch}`,
+      ]).catch(() => "");
+      const origDiffStat = branchStat ? capStat(branchStat) : diffStat;
       return {
         ...worktree,
         branch: worktree.branch,
-        ...(diffStat ? { diffStat } : {}),
+        ...(origDiffStat ? { diffStat: origDiffStat } : {}),
         keptReason: `unmerged commits on branch ${worktree.branch}`,
       };
     }
 
     await git(worktree.repository, ["worktree", "remove", worktree.path]);
     await git(worktree.repository, ["branch", "-D", worktree.branch]).catch(() => undefined);
-    return { ...worktree, branch: activeBranch, removedAt: Date.now() };
+    return { ...worktree, branch: currentBranch || worktree.branch, removedAt: Date.now() };
   } catch (error) {
     return {
       ...worktree,

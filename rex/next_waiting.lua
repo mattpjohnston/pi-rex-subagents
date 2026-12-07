@@ -41,6 +41,46 @@ local function collect_blocks(session_id)
   return blocks, first_windowed
 end
 
+local function civil_days(y, m, d)
+  if m <= 2 then
+    y = y - 1
+    m = m + 12
+  end
+  local era = math.floor(y / 400)
+  local yoe = y - era * 400
+  local doy = math.floor((153 * (m - 3) + 2) / 5) + d - 1
+  local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+end
+
+local function parse_rfc3339(ts)
+  if type(ts) ~= "string" then return nil, nil end
+  local y, mo, d, h, mi, s, frac, tz =
+    ts:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt ](%d%d):(%d%d):(%d%d)(%.?%d*)(.*)$")
+  if not y then return nil, nil end
+  local offset_sec = 0
+  if tz ~= "Z" and tz ~= "z" and tz ~= "" then
+    local sign, oh, om = tz:match("^([+-])(%d%d):?(%d%d)$")
+    if not sign then return nil, nil end
+    offset_sec = (tonumber(oh) * 60 + tonumber(om)) * 60
+    if sign == "-" then offset_sec = -offset_sec end
+  end
+  local days = civil_days(tonumber(y), tonumber(mo), tonumber(d))
+  local secs = days * 86400 + tonumber(h) * 3600 + tonumber(mi) * 60 + tonumber(s) - offset_sec
+  local ns_str = (frac:sub(2) .. "000000000"):sub(1, 9)
+  return secs, tonumber(ns_str) or 0
+end
+
+local function ts_less(a, b)
+  local sa, nsa = parse_rfc3339(a)
+  local sb, nsb = parse_rfc3339(b)
+  if sa and sb then
+    if sa ~= sb then return sa < sb end
+    return nsa < nsb
+  end
+  return a < b
+end
+
 local function oldest_blocked_ts(session_id, block_id)
   local status = rex.call("block.method", {
     session_id = session_id,
@@ -52,7 +92,7 @@ local function oldest_blocked_ts(session_id, block_id)
   local oldest = nil
   for _, rec in ipairs(status.records) do
     if rec.state == "blocked" and type(rec.updated_at) == "string" then
-      if not oldest or rec.updated_at < oldest then oldest = rec.updated_at end
+      if not oldest or ts_less(rec.updated_at, oldest) then oldest = rec.updated_at end
     end
   end
   return oldest
@@ -87,15 +127,30 @@ local function next_waiting(ctx)
     end
   end
   table.sort(candidates, function(a, b)
-    if a.since == b.since then return a.block_id < b.block_id end
-    return a.since < b.since
+    if ts_less(a.since, b.since) then return true end
+    if ts_less(b.since, a.since) then return false end
+    return a.block_id < b.block_id
   end)
   if #candidates == 0 then return {status = "no_waiting"} end
+
+  local ordered = candidates
+  if preferred and #candidates > 1 then
+    for idx, c in ipairs(candidates) do
+      if c.block_id == preferred then
+        ordered = {}
+        for offset = 1, #candidates do
+          local pos = ((idx + offset - 1) % #candidates) + 1
+          ordered[#ordered + 1] = candidates[pos]
+        end
+        break
+      end
+    end
+  end
 
   local ok, attach_err = rex.call("session.attach_all", {event_scope = "session"})
   if not ok then return {status = "error", error = tostring(attach_err)} end
 
-  for _, target in ipairs(candidates) do
+  for _, target in ipairs(ordered) do
     local win = target.window_id
     if not win then
       local anchor = anchor_for_session(target.session_id, preferred, session_anchors[target.session_id])
