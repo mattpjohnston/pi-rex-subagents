@@ -686,12 +686,9 @@ export function attachToRun(options: {
   const paths = runPaths(run.id);
   let watcher: FSWatcher | undefined;
   let fallbackTimer: ReturnType<typeof setInterval> | undefined;
-  // Chain per-run writes so a late program_status write can never overwrite terminal run.json.
-  let writeChain: Promise<void> = Promise.resolve();
   const persistRun = (swallow = true): Promise<void> => {
-    const next = writeChain.then(() => writeRun(run));
-    writeChain = next.catch(() => undefined);
-    return swallow ? writeChain : next;
+    const pending = writeRun(run);
+    return swallow ? pending.catch(() => undefined) : pending;
   };
 
   const cleanup = () => {
