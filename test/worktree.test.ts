@@ -26,6 +26,7 @@ beforeEach(async () => {
   git(repo, ["init", "-q", "-b", "main"]);
   git(repo, ["config", "user.email", "test@example.com"]);
   git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "commit.gpgsign", "false"]);
   await writeFile(join(repo, "sub", "hello.txt"), "initial\n");
   git(repo, ["add", "."]);
   git(repo, ["commit", "-q", "-m", "init"]);
@@ -46,6 +47,7 @@ describe("worktree", () => {
   it("creates worktree preserving subdirectory and removes it when untouched", async () => {
     const created = await createWorktree(repo, join(repo, "sub"), "Fix Login!", "abcdef1234567890");
     expect(created.worktree.branch).toBe("subagent/fix-login-abcdef12");
+    expect(created.worktree.path).toBe(join(root, "app.worktrees", "fix-login-abcdef12"));
     expect(created.cwd).toBe(join(created.worktree.path, "sub"));
     expect(existsSync(join(created.cwd, "hello.txt"))).toBe(true);
 

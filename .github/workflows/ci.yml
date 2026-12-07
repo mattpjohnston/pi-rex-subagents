@@ -17,7 +17,4 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm fmt:check
-      - run: pnpm test
+      - run: bash scripts/check.sh

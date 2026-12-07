@@ -356,6 +356,7 @@ describe("launch", () => {
     execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
     execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
     execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
+    execFileSync("git", ["-C", repo, "config", "commit.gpgsign", "false"]);
     await writeFile(join(repo, "a.txt"), "hi\n");
     execFileSync("git", ["-C", repo, "add", "."]);
     execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
