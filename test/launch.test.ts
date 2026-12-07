@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -15,6 +15,7 @@ import {
   type ActiveRun,
 } from "../src/launch.ts";
 import { openPane, requireLocalRex, RexEvents } from "../src/rex.ts";
+import type { Placement } from "../src/store.ts";
 import {
   markTakenOver,
   readRun,
@@ -48,7 +49,7 @@ async function createFakeRex(
   mode: "complete" | "crash" | "hold",
 ): Promise<string> {
   const script = join(tmp, `fake-rex-${mode}`);
-  const code = `#!/usr/bin/env node
+  const code = `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
@@ -491,11 +492,18 @@ console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: nu
     await expect(requireLocalRex()).rejects.toThrow("Rex session");
   });
 
-  it("forwards PATH on --shell none placements (tab, split, detached)", async () => {
+  it("forwards PATH for every pane placement", async () => {
+    const placements = ["tab", "split", "float", "detached"] as const;
+    const uncovered: Exclude<Placement, (typeof placements)[number]> extends never ? true : never =
+      true;
+    expect(uncovered).toBe(true);
+
     const log = join(tmp, "rex-path.log");
     process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+    const expected = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+    expect(expected.length).toBeGreaterThan(0);
 
-    for (const placement of ["tab", "split", "detached"] as const) {
+    for (const placement of placements) {
       await openPane({
         sessionId: "session:parent",
         parentBlockId: "block:parent",
@@ -511,12 +519,59 @@ console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: nu
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as string[]);
-    const spawnCalls = lines.filter((args) => args[0] === "window" || args[0] === "split");
-    expect(spawnCalls).toHaveLength(3);
-    for (const args of spawnCalls) {
+    const cliSpawns = lines.filter(
+      (args) => (args[0] === "window" && args[1] === "new") || args[0] === "split",
+    );
+    expect(cliSpawns).toHaveLength(3);
+    for (const args of cliSpawns) {
       const envIdx = args.indexOf("--env");
       expect(envIdx).toBeGreaterThan(-1);
       expect(args[envIdx + 1]).toBe("PATH");
+      expect(envIdx).toBeLessThan(args.indexOf("--"));
+    }
+    const layers = lines.filter((args) => args[0] === "api" && args[2] === "session.new_layer");
+    expect(layers).toHaveLength(1);
+    const payload = JSON.parse(layers[0]?.[3] ?? "{}") as {
+      layout?: { block?: { options?: { path_prepend?: string[] } } };
+    };
+    expect(payload.layout?.block?.options?.path_prepend).toEqual(expected);
+  });
+
+  it("forwards PATH when every segment is empty", async () => {
+    const log = join(tmp, "rex-empty-path.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = delimiter;
+    try {
+      for (const placement of ["tab", "split", "detached"] as const) {
+        await openPane({
+          sessionId: "session:parent",
+          parentBlockId: "block:parent",
+          label: `p-empty-${placement}`,
+          cwd: tmp,
+          placement,
+          keepOpen: false,
+          argv: ["/usr/bin/env", "pi"],
+        });
+      }
+    } finally {
+      process.env.PATH = prevPath;
+    }
+
+    const lines = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    const cliSpawns = lines.filter(
+      (args) => (args[0] === "window" && args[1] === "new") || args[0] === "split",
+    );
+    expect(cliSpawns).toHaveLength(3);
+    for (const args of cliSpawns) {
+      const envIdx = args.indexOf("--env");
+      expect(envIdx).toBeGreaterThan(-1);
+      expect(args[envIdx + 1]).toBe("PATH");
+      expect(envIdx).toBeLessThan(args.indexOf("--"));
     }
   });
 

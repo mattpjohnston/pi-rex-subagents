@@ -36,6 +36,17 @@ const RexEventSchema = Type.Object({
 /** Right-half floating pane over the parent's tab. */
 const FLOAT_BOUNDS = [0.5, 0.04, 0.49, 0.92];
 
+/**
+ * `--shell none` does not inherit PATH. CLI panes pass `--env PATH`;
+ * `session.new_layer` passes the non-empty segments as `path_prepend`.
+ */
+function childPath(): { args: string[]; prepend: string[] } {
+  const path = process.env.PATH;
+  const prepend = (path ?? "").split(delimiter).filter(Boolean);
+  // Empty segments mean the current directory, so only an unset/empty PATH omits the flag.
+  return { args: path ? ["--env", "PATH"] : [], prepend };
+}
+
 function asObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Expected JSON object from Rex");
@@ -135,6 +146,7 @@ export async function openPane(options: {
 
   if (placement === "split") {
     if (!parentBlockId) throw new Error("split placement requires a Rex parent block ID");
+    const path = childPath();
     const args = [
       "split",
       "-s",
@@ -150,7 +162,7 @@ export async function openPane(options: {
       ...(keepOpen ? ["--keep-open"] : []),
       "--shell",
       "none",
-      ...(process.env.PATH ? ["--env", "PATH"] : []),
+      ...path.args,
       "--json",
       "--",
       ...argv,
@@ -164,6 +176,7 @@ export async function openPane(options: {
 
   if (placement === "float") {
     if (!parentBlockId) throw new Error("float placement requires a Rex parent block ID");
+    const path = childPath();
     const parent = await locateBlock(parentBlockId, sessionId);
     if (!parent?.windowId) throw new Error("Parent pane is not inside a Rex window");
     const reply = await rexJson([
@@ -184,8 +197,7 @@ export async function openPane(options: {
               command: argv,
               cwd,
               exit: { on_completion: !keepOpen },
-              // session.new_layer doesn't inherit PATH like rex window new does.
-              path_prepend: (process.env.PATH ?? "").split(delimiter).filter(Boolean),
+              path_prepend: path.prepend,
             },
           },
         },
@@ -197,6 +209,7 @@ export async function openPane(options: {
   }
 
   const safeLabel = label.startsWith("-") ? ` ${label}` : label;
+  const path = childPath();
   const reply = await rexJson([
     "window",
     "new",
@@ -209,7 +222,7 @@ export async function openPane(options: {
     ...(keepOpen ? ["--keep-open"] : []),
     "--shell",
     "none",
-    ...(process.env.PATH ? ["--env", "PATH"] : []),
+    ...path.args,
     "--json",
     "--",
     ...argv,
