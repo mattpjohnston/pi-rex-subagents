@@ -40,7 +40,7 @@ async function makeRex(tmp, state) {
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] === "whoami") {
-  console.log(JSON.stringify({ endpoint: "unix:/tmp/probe-rex.sock" }));
+  console.log(JSON.stringify({ endpoint: "unix:/tmp/probe-rex.sock", session_id: "session:parent", window_id: "win:1", block_id: "block:parent" }));
   process.exit(0);
 }
 if (args[0] === "events") {
