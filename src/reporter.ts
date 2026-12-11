@@ -8,6 +8,13 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+  isBlockFocused,
+  requireLocalRex,
+  sessionView,
+  setBlockLabel,
+  setWindowLabel,
+} from "./rex.ts";
+import {
   isTakenOver,
   markTakenOver,
   readResult,
@@ -112,11 +119,35 @@ function lastAssistant(ctx: ExtensionContext): AssistantMessage | undefined {
   return undefined;
 }
 
+async function defaultShouldKeepOpen(run: RunRecord): Promise<boolean> {
+  const who = await requireLocalRex().catch(() => null);
+  const blockId = who?.blockId ?? process.env.REX_BLOCK?.trim() ?? null;
+  if (!who || !blockId) return false;
+  const focused = await isBlockFocused({
+    sessionId: who.sessionId,
+    windowId: who.windowId,
+    blockId,
+  });
+  if (!focused) return false;
+  const doneLabel = `✓ ${run.label}`;
+  await setBlockLabel(who.sessionId, blockId, doneLabel);
+  const view = await sessionView(who.sessionId).catch(() => null);
+  const win = view?.windows.find((w) =>
+    w.layers.some((l) => l.blocks.some((b) => b.blockId === blockId)),
+  );
+  if (win && win.layers.reduce((sum, l) => sum + l.blocks.length, 0) === 1) {
+    await setWindowLabel(who.sessionId, win.windowId, doneLabel);
+  }
+  return true;
+}
+
 export function registerReporter(
   pi: ExtensionAPI,
   run: RunRecord,
   writeStatus?: (seq: string) => void,
+  shouldKeepOpen?: (run: RunRecord) => Promise<boolean>,
 ): void {
+  const keepFocused = shouldKeepOpen ?? defaultShouldKeepOpen;
   const trust = new TrustStatus(
     writeStatus ??
       ((seq) => {
@@ -193,15 +224,21 @@ export function registerReporter(
       if (await isTakenOver(run.id)) return;
       if (await readResult(run.id)) return;
       const derived = deriveOutcome(lastAssistant(ctx), event.aborted);
+      const keepOpenForFocus = await keepFocused(run).catch(() => false);
       await writeResult({
         version: 2,
         runId: run.id,
         ...derived,
         sessionFile: ctx.sessionManager.getSessionFile() ?? null,
         model: currentModel(ctx),
+        ...(keepOpenForFocus ? { keptOpenForFocus: true } : {}),
         finishedAt: Date.now(),
       });
-      ctx.shutdown();
+      if (keepOpenForFocus) {
+        ctx.ui.notify("Subagent finished. Keeping this pane open because it is focused.", "info");
+      } else {
+        ctx.shutdown();
+      }
     });
   });
 

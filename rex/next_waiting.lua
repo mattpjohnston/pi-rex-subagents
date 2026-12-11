@@ -18,6 +18,9 @@ local function collect_blocks(session_id)
               session_id = session_id,
               window_id = win.window_id,
               block_id = block.block_id,
+              layer_id = layer.layer_id,
+              layer_kind = layer.kind,
+              layer_state = layer.state,
             }
           end
         end
@@ -168,6 +171,14 @@ local function next_waiting(ctx)
       end
     end
     if win then
+      if target.layer_id and target.layer_kind == "floating" and target.layer_state == "minimized" then
+        rex.call("session.set_layer_state", {
+          session_id = target.session_id,
+          layer_id = target.layer_id,
+          state = "normal",
+          focus = true,
+        })
+      end
       rex.session.focus_block{session_id = target.session_id, block_id = target.block_id}
       rex.client.queue("session.select", {session_id = target.session_id, window_id = win})
       return {

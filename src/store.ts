@@ -63,7 +63,12 @@ export const ModelSettings = Type.Object(
 export type ModelSettings = Static<typeof ModelSettings>;
 
 export const RexLocation = Type.Object(
-  { sessionId: nonEmpty, windowId: Type.Union([nonEmpty, Type.Null()]), blockId: nonEmpty },
+  {
+    sessionId: nonEmpty,
+    windowId: Type.Union([nonEmpty, Type.Null()]),
+    blockId: nonEmpty,
+    layerId: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  },
   strict,
 );
 export type RexLocation = Static<typeof RexLocation>;
@@ -132,6 +137,7 @@ export const ResultFile = Type.Object(
     reason: Type.Union([Type.String(), Type.Null()]),
     sessionFile: Type.Union([nonEmpty, Type.Null()]),
     model: ModelSettings,
+    keptOpenForFocus: Type.Optional(Type.Boolean()),
     finishedAt: Type.Number(),
   },
   strict,

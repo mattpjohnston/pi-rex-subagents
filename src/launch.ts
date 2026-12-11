@@ -678,6 +678,7 @@ export async function launchSubagent(options: {
     const argv = await buildChildArgv(run, entry, input.task, continueSessionFile);
     run.rex = await openPane({
       sessionId: rex.sessionId,
+      parentWindowId: rex.windowId,
       parentBlockId: rex.blockId ?? process.env.REX_BLOCK,
       label,
       cwd: effectiveCwd,
@@ -735,10 +736,13 @@ export function attachToRun(options: {
   const { run, events, liveRuns, releaseSlot, releaseRepo, signal, onChange, onWaiting } = options;
   const blockId = run.rex?.blockId;
   let cancelled = false;
-  let finished = false;
+  let detached = false;
+  let finalizePromise: Promise<void> | undefined;
   let checking = false;
   let recheckNeeded = false;
   let cancelPromise: Promise<RunRecord["status"]> | undefined;
+  const pendingFinalize = (): Promise<void> | undefined => finalizePromise;
+  const isClosed = () => detached || finalizePromise !== undefined;
   let settleDone: (outcome: RunOutcome) => void = () => undefined;
   let rejectDone: (error: unknown) => void = () => undefined;
   const done = new Promise<RunOutcome>((resolve, reject) => {
@@ -770,73 +774,76 @@ export function attachToRun(options: {
   };
 
   const detach = () => {
-    if (finished) return;
-    finished = true;
+    if (isClosed()) return;
+    detached = true;
     cleanup();
   };
 
-  const finalize = async (forced?: {
+  const finalize = (forced?: {
     status: RunRecord["status"];
     result?: ResultFile | null;
     diagnostic?: string | null;
-  }) => {
-    if (finished) return;
-    finished = true;
-    cleanup();
-    try {
-      let result: ResultFile | null = null;
-      let resultError: unknown;
-      if (forced?.result !== undefined) {
-        result = forced.result;
-      } else {
-        try {
-          result = await readResult(run.id);
-        } catch (error) {
-          resultError = error;
+  }): Promise<void> => {
+    if (finalizePromise) return finalizePromise;
+    if (detached) return Promise.resolve();
+    finalizePromise = Promise.resolve().then(async () => {
+      try {
+        let result: ResultFile | null = null;
+        let resultError: unknown;
+        if (forced?.result !== undefined) {
+          result = forced.result;
+        } else {
+          try {
+            result = await readResult(run.id);
+          } catch (error) {
+            resultError = error;
+          }
         }
-      }
-      const taken = await isTakenOver(run.id);
-      run.waiting = null;
+        const taken = await isTakenOver(run.id);
+        run.waiting = null;
 
-      if (result && !taken) {
-        run.sessionFile = result.sessionFile;
-        run.model = result.model;
-      }
+        if (result && !taken) {
+          run.sessionFile = result.sessionFile;
+          run.model = result.model;
+        }
 
-      if (taken && !result) {
-        run.status = "taken_over";
-      } else if (cancelled) {
-        run.status = "cancelled";
-      } else if (forced) {
-        run.status = forced.status;
-        if (forced.diagnostic) run.diagnostic = forced.diagnostic;
-      } else if (resultError) {
-        run.status = "failed";
-        run.diagnostic = `Corrupt result.json: ${errorText(resultError)}`;
-      } else if (result) {
-        run.status = result.outcome;
-      } else {
-        run.status = "failed";
-        const tail = run.rex ? await screenTail(run.rex) : null;
-        run.diagnostic = tail
-          ? `Exited without writing a result.\nLast terminal lines:\n${tail}`
-          : "Exited without writing a result.";
-      }
+        if (taken && !result) {
+          run.status = "taken_over";
+        } else if (cancelled) {
+          run.status = "cancelled";
+        } else if (forced) {
+          run.status = forced.status;
+          if (forced.diagnostic) run.diagnostic = forced.diagnostic;
+        } else if (resultError) {
+          run.status = "failed";
+          run.diagnostic = `Corrupt result.json: ${errorText(resultError)}`;
+        } else if (result) {
+          run.status = result.outcome;
+        } else {
+          run.status = "failed";
+          const tail = run.rex ? await screenTail(run.rex) : null;
+          run.diagnostic = tail
+            ? `Exited without writing a result.\nLast terminal lines:\n${tail}`
+            : "Exited without writing a result.";
+        }
 
-      if (run.worktree && run.status !== "taken_over") {
-        run.worktree = await finishWorktree(run.worktree);
+        if (run.worktree && run.status !== "taken_over") {
+          run.worktree = await finishWorktree(run.worktree);
+        }
+        run.finishedAt = Date.now();
+        await persistRun(false);
+        onChange?.(run);
+        settleDone({ run, result });
+      } catch (error) {
+        rejectDone(error);
       }
-      run.finishedAt = Date.now();
-      await persistRun(false);
-      onChange?.(run);
-      settleDone({ run, result });
-    } catch (error) {
-      rejectDone(error);
-    }
+    });
+    cleanup();
+    return finalizePromise;
   };
 
   const checkDiskAndProcess = async () => {
-    if (finished) return;
+    if (isClosed()) return;
     if (checking) {
       recheckNeeded = true;
       return;
@@ -845,7 +852,7 @@ export function attachToRun(options: {
     try {
       do {
         recheckNeeded = false;
-        if (finished) return;
+        if (isClosed()) return;
         if (await isTakenOver(run.id)) {
           await finalize({ status: "taken_over", result: null });
           return;
@@ -862,9 +869,9 @@ export function attachToRun(options: {
           return;
         }
         if (result) {
-          if (run.rex) {
+          if (run.rex && !result.keptOpenForFocus) {
             const deadline = Date.now() + 3_000;
-            while (Date.now() < deadline && !finished) {
+            while (Date.now() < deadline && !isClosed()) {
               const obs = await observeProcess(run.rex);
               if (obs.process.state === "exited") break;
               await delay(150);
@@ -880,14 +887,14 @@ export function attachToRun(options: {
             return;
           }
         }
-      } while (recheckNeeded && !finished);
+      } while (recheckNeeded && !isClosed());
     } finally {
       checking = false;
     }
   };
 
   const onRexEvent = (event: BlockEvent) => {
-    if (finished) return;
+    if (isClosed()) return;
     if (event.name === "child_exited") {
       void checkDiskAndProcess().catch(() => undefined);
       return;
@@ -926,20 +933,35 @@ export function attachToRun(options: {
   const cancelRun = (): Promise<RunRecord["status"]> => {
     if (cancelPromise) return cancelPromise;
     cancelPromise = (async () => {
-      if (finished) return run.status;
+      const waitIfFinalizing = async (): Promise<RunRecord["status"] | null> => {
+        const inflight = pendingFinalize();
+        if (!inflight) return null;
+        await inflight;
+        return run.status;
+      };
+
+      const already = await waitIfFinalizing();
+      if (already !== null) return already;
+      if (detached) return run.status;
       if (await isTakenOver(run.id)) {
         await finalize({ status: "taken_over", result: null });
-        return "taken_over";
+        return run.status;
       }
+      const afterTaken = await waitIfFinalizing();
+      if (afterTaken !== null) return afterTaken;
       const existing = await readResult(run.id).catch(() => null);
-      if (existing?.outcome === "completed") {
-        if (run.rex) await waitForExit(run.rex, 3_000, 150);
+      if (existing && (existing.outcome === "completed" || existing.keptOpenForFocus)) {
+        if (run.rex && !existing.keptOpenForFocus) await waitForExit(run.rex, 3_000, 150);
         await finalize({ status: existing.outcome, result: existing });
         return run.status;
       }
+      const afterExisting = await waitIfFinalizing();
+      if (afterExisting !== null) return afterExisting;
       cancelled = true;
       if (run.rex) {
         const stopped = await terminateRexPane(run.rex, run.keepOpen);
+        const afterStop = await waitIfFinalizing();
+        if (afterStop !== null) return afterStop;
         if (!stopped) {
           // Rex couldn't confirm process exit (e.g. unreachable with keepOpen: true); keep reservation
           // and allow retrying cancel instead of pretending the writer stopped.
@@ -949,7 +971,7 @@ export function attachToRun(options: {
         }
       }
       const raced = await readResult(run.id).catch(() => null);
-      if (raced?.outcome === "completed") {
+      if (raced && (raced.outcome === "completed" || raced.keptOpenForFocus)) {
         cancelled = false;
         await finalize({ status: raced.outcome, result: raced });
         return run.status;

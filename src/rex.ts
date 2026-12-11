@@ -18,6 +18,36 @@ export interface BlockEvent {
   payload: unknown;
 }
 
+export interface SessionViewBlock {
+  blockId: string;
+  label?: string;
+  creatorName?: string;
+}
+
+export interface SessionViewLayer {
+  layerId: string;
+  kind: string;
+  state?: string;
+  blocks: SessionViewBlock[];
+}
+
+export interface SessionViewWindow {
+  windowId: string;
+  label?: string;
+  focusedBlockId?: string | null;
+  layers: SessionViewLayer[];
+}
+
+export interface SessionView {
+  sessionId: string;
+  label?: string;
+  activeWindowId: string | null;
+  windows: SessionViewWindow[];
+}
+
+export const MIN_SPLIT_COLS = 120;
+export const MAX_TILED_BLOCKS_FOR_SPLIT = 3;
+
 const RexEventSchema = Type.Object({
   type: Type.Literal("session_event"),
   payload: Type.Object({
@@ -83,6 +113,129 @@ export async function rexJson(args: string[]): Promise<Record<string, unknown>> 
   return asObject(JSON.parse(reply.stdout));
 }
 
+async function rexApiCall(
+  method: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return rexJson(["api", "call", method, JSON.stringify(payload)]);
+}
+
+export async function sessionView(sessionId: string): Promise<SessionView> {
+  const raw = await rexApiCall("session.view", { session_id: sessionId });
+  const rawWindows = Array.isArray(raw.windows) ? raw.windows : [];
+  const windows: SessionViewWindow[] = [];
+  for (const w of rawWindows) {
+    const wo = asObject(w);
+    if (typeof wo.window_id !== "string") continue;
+    const rawLayers = Array.isArray(wo.layers) ? wo.layers : [];
+    const layers: SessionViewLayer[] = [];
+    for (const l of rawLayers) {
+      const lo = asObject(l);
+      if (typeof lo.layer_id !== "string") continue;
+      const rawBlocks = Array.isArray(lo.blocks) ? lo.blocks : [];
+      const blocks: SessionViewBlock[] = [];
+      for (const b of rawBlocks) {
+        const bo = asObject(b);
+        if (typeof bo.block_id !== "string") continue;
+        blocks.push({
+          blockId: bo.block_id,
+          ...(typeof bo.label === "string" ? { label: bo.label } : {}),
+          ...(typeof bo.creator_name === "string" ? { creatorName: bo.creator_name } : {}),
+        });
+      }
+      layers.push({
+        layerId: lo.layer_id,
+        kind: typeof lo.kind === "string" ? lo.kind : "tiled",
+        ...(typeof lo.state === "string" ? { state: lo.state } : {}),
+        blocks,
+      });
+    }
+    windows.push({
+      windowId: wo.window_id,
+      ...(typeof wo.label === "string" ? { label: wo.label } : {}),
+      focusedBlockId: typeof wo.focused_block_id === "string" ? wo.focused_block_id : null,
+      layers,
+    });
+  }
+  return {
+    sessionId,
+    ...(typeof raw.label === "string" ? { label: raw.label } : {}),
+    activeWindowId: typeof raw.active_window_id === "string" ? raw.active_window_id : null,
+    windows,
+  };
+}
+
+export async function isBlockFocused(location: RexLocation): Promise<boolean> {
+  try {
+    const view = await sessionView(location.sessionId);
+    const active = view.windows.find((w) => w.windowId === view.activeWindowId);
+    if (!active || active.focusedBlockId !== location.blockId) return false;
+    const layer = active.layers.find((l) => l.blocks.some((b) => b.blockId === location.blockId));
+    return layer?.state !== "minimized";
+  } catch {
+    return false;
+  }
+}
+
+export async function terminalSize(
+  location: RexLocation,
+): Promise<{ cols: number; rows: number } | null> {
+  try {
+    const reply = await rexJson([
+      "block",
+      "call",
+      "-s",
+      location.sessionId,
+      "-b",
+      location.blockId,
+      "size",
+    ]);
+    const cols = typeof reply.columns === "number" ? reply.columns : null;
+    const rows = typeof reply.rows === "number" ? reply.rows : null;
+    return cols && rows ? { cols, rows } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function setBlockLabel(
+  sessionId: string,
+  blockId: string,
+  label: string,
+): Promise<void> {
+  await rexApiCall("session.set_block_label", {
+    session_id: sessionId,
+    block_id: blockId,
+    label,
+  }).catch(() => undefined);
+}
+
+export async function setWindowLabel(
+  sessionId: string,
+  windowId: string,
+  label: string,
+): Promise<void> {
+  await rexApiCall("session.set_window_label", {
+    session_id: sessionId,
+    window_id: windowId,
+    label,
+  }).catch(() => undefined);
+}
+
+export async function setLayerState(
+  sessionId: string,
+  layerId: string,
+  state: "normal" | "minimized",
+  focus = false,
+): Promise<void> {
+  await rexApiCall("session.set_layer_state", {
+    session_id: sessionId,
+    layer_id: layerId,
+    state,
+    ...(state === "normal" && focus ? { focus: true } : {}),
+  });
+}
+
 export interface RexWhoami {
   sessionId: string;
   windowId: string | null;
@@ -133,8 +286,73 @@ export async function locateBlock(
   return null;
 }
 
+async function openTabPane(options: {
+  sessionId: string;
+  parentWindowId?: string | null;
+  label: string;
+  cwd: string;
+  keepOpen: boolean;
+  argv: string[];
+  detached?: boolean;
+}): Promise<RexLocation> {
+  const { sessionId, parentWindowId, label, cwd, keepOpen, argv, detached } = options;
+  const safeLabel = label.startsWith("-") ? ` ${label}` : label;
+  const path = childPath();
+  const reply = await rexJson([
+    "window",
+    "new",
+    "-s",
+    sessionId,
+    safeLabel,
+    "--focus=false",
+    "-c",
+    cwd,
+    ...(keepOpen ? ["--keep-open"] : []),
+    "--shell",
+    "none",
+    ...path.args,
+    "--json",
+    "--",
+    ...argv,
+  ]);
+  const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
+  if (typeof reply.window_id !== "string" || typeof blockId !== "string") {
+    throw new Error("Rex window new returned invalid IDs");
+  }
+  const opened: RexLocation = { sessionId, windowId: reply.window_id, blockId };
+  if (detached) {
+    try {
+      await rexApiCall("session.detach_block", { session_id: sessionId, block_id: blockId });
+      await rexApiCall("session.set_block_label", {
+        session_id: sessionId,
+        block_id: blockId,
+        label,
+      });
+      return { sessionId, windowId: null, blockId };
+    } catch {
+      return opened;
+    }
+  }
+  if (parentWindowId) {
+    const view = await sessionView(sessionId).catch(() => null);
+    if (view) {
+      const parentIdx = view.windows.findIndex((w) => w.windowId === parentWindowId);
+      const nextWin = parentIdx >= 0 ? view.windows[parentIdx + 1] : undefined;
+      if (nextWin && nextWin.windowId !== reply.window_id) {
+        await rexApiCall("session.move_window", {
+          session_id: sessionId,
+          window_id: reply.window_id,
+          before_window_id: nextWin.windowId,
+        }).catch(() => undefined);
+      }
+    }
+  }
+  return opened;
+}
+
 export async function openPane(options: {
   sessionId: string;
+  parentWindowId?: string | null;
   parentBlockId?: string;
   label: string;
   cwd: string;
@@ -142,10 +360,39 @@ export async function openPane(options: {
   keepOpen: boolean;
   argv: string[];
 }): Promise<RexLocation> {
-  const { sessionId, parentBlockId, label, cwd, placement, keepOpen, argv } = options;
+  const { sessionId, parentWindowId, parentBlockId, label, cwd, placement, keepOpen, argv } =
+    options;
 
   if (placement === "split") {
     if (!parentBlockId) throw new Error("split placement requires a Rex parent block ID");
+    const size = await terminalSize({
+      sessionId,
+      windowId: parentWindowId ?? null,
+      blockId: parentBlockId,
+    });
+    if (size && size.cols < MIN_SPLIT_COLS) {
+      return openTabPane({ sessionId, parentWindowId, label, cwd, keepOpen, argv });
+    }
+    const view = await sessionView(sessionId).catch(() => null);
+    const parentWin =
+      view?.windows.find((w) =>
+        w.layers.some((l) => l.blocks.some((b) => b.blockId === parentBlockId)),
+      ) ?? (parentWindowId ? view?.windows.find((w) => w.windowId === parentWindowId) : undefined);
+    if (parentWin) {
+      const tiledBlocks = parentWin.layers
+        .filter((l) => l.kind !== "floating")
+        .reduce((sum, l) => sum + l.blocks.length, 0);
+      if (tiledBlocks >= MAX_TILED_BLOCKS_FOR_SPLIT) {
+        return openTabPane({
+          sessionId,
+          parentWindowId: parentWin.windowId,
+          label,
+          cwd,
+          keepOpen,
+          argv,
+        });
+      }
+    }
     const path = childPath();
     const args = [
       "split",
@@ -179,78 +426,60 @@ export async function openPane(options: {
     const path = childPath();
     const parent = await locateBlock(parentBlockId, sessionId);
     if (!parent?.windowId) throw new Error("Parent pane is not inside a Rex window");
-    const reply = await rexJson([
-      "api",
-      "call",
-      "session.new_layer",
-      JSON.stringify({
-        session_id: sessionId,
-        window_id: parent.windowId,
-        bounds: FLOAT_BOUNDS,
-        focus: false,
-        layout: {
-          block: {
-            flavor: "com.superlogical.terminal.shell",
-            label,
-            options: {
-              shell: "none",
-              command: argv,
-              cwd,
-              exit: { on_completion: !keepOpen },
-              path_prepend: path.prepend,
-            },
+    const view = await sessionView(sessionId).catch(() => null);
+    const parentWin = view?.windows.find((w) => w.windowId === parent.windowId);
+    if (parentWin?.layers.some((l) => l.kind === "floating" && l.blocks.length > 0)) {
+      return openTabPane({
+        sessionId,
+        parentWindowId: parent.windowId,
+        label,
+        cwd,
+        keepOpen,
+        argv,
+      });
+    }
+    const reply = await rexApiCall("session.new_layer", {
+      session_id: sessionId,
+      window_id: parent.windowId,
+      bounds: FLOAT_BOUNDS,
+      focus: false,
+      layout: {
+        block: {
+          flavor: "com.superlogical.terminal.shell",
+          label,
+          options: {
+            shell: "none",
+            command: argv,
+            cwd,
+            exit: { on_completion: !keepOpen },
+            path_prepend: path.prepend,
           },
         },
-      }),
-    ]);
+      },
+    });
     const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
+    const layerId = typeof reply.layer_id === "string" ? reply.layer_id : null;
     if (typeof blockId !== "string") throw new Error("Rex new_layer returned no block ID");
-    return { sessionId, windowId: parent.windowId, blockId };
+    if (layerId) {
+      await setLayerState(sessionId, layerId, "minimized", false).catch(() => undefined);
+    }
+    return {
+      sessionId,
+      windowId: parent.windowId,
+      blockId,
+      ...(layerId ? { layerId } : {}),
+    };
   }
 
-  const safeLabel = label.startsWith("-") ? ` ${label}` : label;
-  const path = childPath();
-  const reply = await rexJson([
-    "window",
-    "new",
-    "-s",
+  return openTabPane({
     sessionId,
-    safeLabel,
-    "--focus=false",
-    "-c",
+    parentWindowId,
+    label,
     cwd,
-    ...(keepOpen ? ["--keep-open"] : []),
-    "--shell",
-    "none",
-    ...path.args,
-    "--json",
-    "--",
-    ...argv,
-  ]);
-  const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
-  if (typeof reply.window_id !== "string" || typeof blockId !== "string") {
-    throw new Error("Rex window new returned invalid IDs");
-  }
-  const opened: RexLocation = { sessionId, windowId: reply.window_id, blockId };
-  if (placement !== "detached") return opened;
-
-  try {
-    await rexJson([
-      "api",
-      "call",
-      "session.detach_block",
-      JSON.stringify({ session_id: sessionId, block_id: blockId }),
-    ]);
-    await rexJson([
-      "api",
-      "call",
-      "session.set_block_label",
-      JSON.stringify({ session_id: sessionId, block_id: blockId, label }),
-    ]);
-    return { sessionId, windowId: null, blockId };
-  } catch {
-    return opened;
-  }
+    keepOpen,
+    argv,
+    detached: placement === "detached",
+  });
 }
 
 export async function listAllBlockLocations(): Promise<Map<string, RexLocation> | null> {
@@ -331,26 +560,40 @@ export async function focusBlock(location: RexLocation, anchorBlockId?: string):
   let target = location;
   if (target.windowId === null) {
     if (!anchorBlockId) throw new Error("Detached pane needs REX_BLOCK to reattach as a split");
-    await rexJson([
-      "api",
-      "call",
-      "session.move_block",
-      JSON.stringify({
-        session_id: target.sessionId,
-        block_id: target.blockId,
-        anchor_block_id: anchorBlockId,
-      }),
-    ]);
+    await rexApiCall("session.move_block", {
+      session_id: target.sessionId,
+      block_id: target.blockId,
+      anchor_block_id: anchorBlockId,
+    });
     const relocated = await locateBlock(target.blockId, target.sessionId);
     if (!relocated?.windowId) return;
     target = relocated;
   }
-  await rexJson([
-    "api",
-    "call",
-    "session.focus_block",
-    JSON.stringify({ session_id: target.sessionId, block_id: target.blockId }),
-  ]);
+  const view = await sessionView(target.sessionId).catch(() => null);
+  let layerIdToExpand: string | null = null;
+  let foundInView = false;
+  if (view) {
+    for (const win of view.windows) {
+      const layer = win.layers.find((l) => l.blocks.some((b) => b.blockId === target.blockId));
+      if (layer) {
+        foundInView = true;
+        if (layer.kind === "floating" && layer.state === "minimized") {
+          layerIdToExpand = layer.layerId;
+        }
+        break;
+      }
+    }
+  }
+  if (!foundInView && target.layerId) {
+    layerIdToExpand = target.layerId;
+  }
+  if (layerIdToExpand) {
+    await setLayerState(target.sessionId, layerIdToExpand, "normal", true).catch(() => undefined);
+  }
+  await rexApiCall("session.focus_block", {
+    session_id: target.sessionId,
+    block_id: target.blockId,
+  });
   await rexCommand([
     "do",
     "session.select",

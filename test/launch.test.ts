@@ -7,6 +7,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  attachToRun,
   buildChildArgv,
   ConcurrencyGate,
   formatRunResult,
@@ -14,7 +15,7 @@ import {
   resolveModelSettings,
   type ActiveRun,
 } from "../src/launch.ts";
-import { openPane, requireLocalRex, RexEvents } from "../src/rex.ts";
+import { focusBlock, isBlockFocused, openPane, requireLocalRex, RexEvents } from "../src/rex.ts";
 import type { Placement } from "../src/store.ts";
 import {
   markTakenOver,
@@ -1091,5 +1092,368 @@ console.log(JSON.stringify({}));
     const second = await secondPromise;
     await second.cancel();
     await Promise.all([first.done, second.done]);
+  });
+
+  it("finalizes immediately without a 3s exit wait when result.keptOpenForFocus is true", async () => {
+    const log = join(tmp, "rex-kept-focus.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+
+    const handle = await launchSubagent({
+      input: { task: "quick check", label: "focused-child", background: true },
+      ctx: fakeCtx(tmp),
+      entry: "/ext/index.ts",
+      events,
+      gate: new ConcurrencyGate(),
+      liveRuns: new Map(),
+      reservedRepos: new Map(),
+    });
+
+    const start = Date.now();
+    await writeResult({
+      version: 2,
+      runId: handle.run.id,
+      outcome: "completed",
+      assistantText: "kept open answer",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: "/tmp/kept.jsonl",
+      model: handle.run.model,
+      keptOpenForFocus: true,
+      finishedAt: Date.now(),
+    });
+    const outcome = await handle.done;
+    const elapsedMs = Date.now() - start;
+
+    expect(outcome.run.status).toBe("completed");
+    expect(outcome.result?.keptOpenForFocus).toBe(true);
+    expect(outcome.result?.assistantText).toBe("kept open answer");
+    // Must not spend 3 seconds polling observeProcess when keptOpenForFocus is true.
+    expect(elapsedMs).toBeLessThan(1_500);
+  });
+
+  it("moves new tabs adjacent to parentWindowId, guards splits, minimizes floats, and expands drawers on focus", async () => {
+    const makeLayoutRex = async (
+      name: string,
+      opts: {
+        logPath: string;
+        size?: { columns: number; rows: number };
+        view: unknown;
+        newWindowId?: string;
+      },
+    ) => {
+      const script = join(tmp, name);
+      await writeFile(
+        script,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(opts.logPath)}, JSON.stringify(args) + "\\n");
+if (args[0] === "window" && args[1] === "new") {
+  console.log(JSON.stringify({ window_id: ${JSON.stringify(opts.newWindowId ?? "win:new")}, block_ids: ["blk:newtab"] }));
+  process.exit(0);
+}
+if (args[0] === "split") {
+  console.log(JSON.stringify({ block_ids: ["blk:newsplit"] }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "inspect") {
+  console.log(JSON.stringify({ session_id: args[3], block: { block_id: args[4], window_id: "win:parent" } }));
+  process.exit(0);
+}
+if (args[0] === "block" && args[1] === "call" && args[6] === "size") {
+  console.log(JSON.stringify(${JSON.stringify(opts.size ?? {})}));
+  process.exit(0);
+}
+if (args[0] === "api" && args[1] === "call" && args[2] === "session.view") {
+  console.log(JSON.stringify(${JSON.stringify(opts.view)}));
+  process.exit(0);
+}
+if (args[0] === "api" && args[1] === "call" && args[2] === "session.new_layer") {
+  console.log(JSON.stringify({ layer_id: "layer:float1", block_ids: ["blk:newfloat"] }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true }));
+`,
+        { mode: 0o755 },
+      );
+      await chmod(script, 0o755);
+      return script;
+    };
+
+    const readCalls = async (logPath: string) =>
+      (await readFile(logPath, "utf8"))
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as string[]);
+
+    // 1. Adjacent tab moves before the window immediately after parentWindowId.
+    const tabLog = join(tmp, "rex-tab-adj.log");
+    process.env.PI_SUBAGENTS_REX = await makeLayoutRex("rex-tab-adj", {
+      logPath: tabLog,
+      view: {
+        active_window_id: "win:parent",
+        windows: [
+          { window_id: "win:parent", focused_block_id: "blk:parent", layers: [] },
+          { window_id: "win:other", layers: [] },
+          { window_id: "win:new", layers: [] },
+        ],
+      },
+    });
+    await openPane({
+      sessionId: "session:1",
+      parentWindowId: "win:parent",
+      label: "adj-tab",
+      cwd: tmp,
+      placement: "tab",
+      keepOpen: false,
+      argv: ["/usr/bin/env", "pi"],
+    });
+    const tabCalls = await readCalls(tabLog);
+    const moveCall = tabCalls.find((a) => a[0] === "api" && a[2] === "session.move_window");
+    expect(moveCall).toBeDefined();
+    expect(JSON.parse(moveCall?.[3] ?? "{}")).toEqual({
+      session_id: "session:1",
+      window_id: "win:new",
+      before_window_id: "win:other",
+    });
+
+    // 2. Split falls back to adjacent tab when parent pane is narrower than 120 columns.
+    const narrowLog = join(tmp, "rex-narrow.log");
+    process.env.PI_SUBAGENTS_REX = await makeLayoutRex("rex-narrow", {
+      logPath: narrowLog,
+      size: { columns: 100, rows: 40 },
+      view: {
+        active_window_id: "win:parent",
+        windows: [
+          {
+            window_id: "win:parent",
+            layers: [{ layer_id: "l1", kind: "tiled", blocks: [{ block_id: "blk:parent" }] }],
+          },
+          { window_id: "win:other", layers: [] },
+          { window_id: "win:new", layers: [] },
+        ],
+      },
+    });
+    const narrowLoc = await openPane({
+      sessionId: "session:1",
+      parentWindowId: "win:parent",
+      parentBlockId: "blk:parent",
+      label: "narrow-split",
+      cwd: tmp,
+      placement: "split",
+      keepOpen: false,
+      argv: ["/usr/bin/env", "pi"],
+    });
+    expect(narrowLoc.blockId).toBe("blk:newtab");
+    const narrowCalls = await readCalls(narrowLog);
+    expect(narrowCalls.some((a) => a[0] === "split")).toBe(false);
+    expect(narrowCalls.some((a) => a[0] === "window" && a[1] === "new")).toBe(true);
+    expect(narrowCalls.some((a) => a[2] === "session.move_window")).toBe(true);
+
+    // 3. Split falls back to adjacent tab when parent window already has >= 3 tiled blocks.
+    const crowdedLog = join(tmp, "rex-crowded.log");
+    process.env.PI_SUBAGENTS_REX = await makeLayoutRex("rex-crowded", {
+      logPath: crowdedLog,
+      size: { columns: 200, rows: 50 },
+      view: {
+        active_window_id: "win:parent",
+        windows: [
+          {
+            window_id: "win:parent",
+            layers: [
+              {
+                layer_id: "l1",
+                kind: "tiled",
+                blocks: [{ block_id: "blk:parent" }, { block_id: "blk:2" }, { block_id: "blk:3" }],
+              },
+            ],
+          },
+          { window_id: "win:other", layers: [] },
+          { window_id: "win:new", layers: [] },
+        ],
+      },
+    });
+    const crowdedLoc = await openPane({
+      sessionId: "session:1",
+      parentWindowId: "win:parent",
+      parentBlockId: "blk:parent",
+      label: "crowded-split",
+      cwd: tmp,
+      placement: "split",
+      keepOpen: false,
+      argv: ["/usr/bin/env", "pi"],
+    });
+    expect(crowdedLoc.blockId).toBe("blk:newtab");
+    const crowdedCalls = await readCalls(crowdedLog);
+    expect(crowdedCalls.some((a) => a[0] === "split")).toBe(false);
+    expect(crowdedCalls.some((a) => a[2] === "session.move_window")).toBe(true);
+
+    // 4. Float starts minimized via session.set_layer_state and returns layerId.
+    const floatLog = join(tmp, "rex-float-min.log");
+    process.env.PI_SUBAGENTS_REX = await makeLayoutRex("rex-float-min", {
+      logPath: floatLog,
+      view: {
+        active_window_id: "win:parent",
+        windows: [
+          {
+            window_id: "win:parent",
+            focused_block_id: "blk:parent",
+            layers: [{ layer_id: "l1", kind: "tiled", blocks: [{ block_id: "blk:parent" }] }],
+          },
+        ],
+      },
+    });
+    const floatLoc = await openPane({
+      sessionId: "session:1",
+      parentWindowId: "win:parent",
+      parentBlockId: "blk:parent",
+      label: "quiet-float",
+      cwd: tmp,
+      placement: "float",
+      keepOpen: false,
+      argv: ["/usr/bin/env", "pi"],
+    });
+    expect(floatLoc).toEqual({
+      sessionId: "session:1",
+      windowId: "win:parent",
+      blockId: "blk:newfloat",
+      layerId: "layer:float1",
+    });
+    const floatCalls = await readCalls(floatLog);
+    const minCall = floatCalls.find((a) => a[0] === "api" && a[2] === "session.set_layer_state");
+    expect(minCall).toBeDefined();
+    expect(JSON.parse(minCall?.[3] ?? "{}")).toEqual({
+      session_id: "session:1",
+      layer_id: "layer:float1",
+      state: "minimized",
+    });
+
+    // 5. Float falls back to adjacent tab if an active floating layer already exists in parent window.
+    const existingFloatLog = join(tmp, "rex-float-exists.log");
+    process.env.PI_SUBAGENTS_REX = await makeLayoutRex("rex-float-exists", {
+      logPath: existingFloatLog,
+      view: {
+        active_window_id: "win:parent",
+        windows: [
+          {
+            window_id: "win:parent",
+            focused_block_id: "blk:float0",
+            layers: [
+              { layer_id: "l1", kind: "tiled", blocks: [{ block_id: "blk:parent" }] },
+              {
+                layer_id: "layer:float0",
+                kind: "floating",
+                state: "minimized",
+                blocks: [{ block_id: "blk:float0" }],
+              },
+            ],
+          },
+          { window_id: "win:other", layers: [] },
+          { window_id: "win:new", layers: [] },
+        ],
+      },
+    });
+    const fallbackFloatLoc = await openPane({
+      sessionId: "session:1",
+      parentWindowId: "win:parent",
+      parentBlockId: "blk:parent",
+      label: "second-float",
+      cwd: tmp,
+      placement: "float",
+      keepOpen: false,
+      argv: ["/usr/bin/env", "pi"],
+    });
+    expect(fallbackFloatLoc.blockId).toBe("blk:newtab");
+    const existingFloatCalls = await readCalls(existingFloatLog);
+    expect(existingFloatCalls.some((a) => a[2] === "session.new_layer")).toBe(false);
+    expect(existingFloatCalls.some((a) => a[0] === "window" && a[1] === "new")).toBe(true);
+
+    // Minimized floating block is NOT considered focused even if focused_block_id matches.
+    expect(
+      await isBlockFocused({
+        sessionId: "session:1",
+        windowId: "win:parent",
+        blockId: "blk:float0",
+      }),
+    ).toBe(false);
+
+    // focusBlock expands a minimized floating layer before focusing it.
+    await focusBlock({
+      sessionId: "session:1",
+      windowId: "win:parent",
+      blockId: "blk:float0",
+    });
+    const focusCalls = await readCalls(existingFloatLog);
+    const expandIdx = focusCalls.findIndex(
+      (a) => a[0] === "api" && a[2] === "session.set_layer_state",
+    );
+    const focusIdx = focusCalls.findIndex((a) => a[0] === "api" && a[2] === "session.focus_block");
+    expect(expandIdx).toBeGreaterThan(-1);
+    expect(focusIdx).toBeGreaterThan(expandIdx);
+    expect(JSON.parse(focusCalls[expandIdx]?.[3] ?? "{}")).toEqual({
+      session_id: "session:1",
+      layer_id: "layer:float0",
+      state: "normal",
+      focus: true,
+    });
+  });
+
+  it("awaits in-flight finalize() from cancel() instead of returning stale running status", async () => {
+    const log = join(tmp, "rex-race.log");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold");
+
+    const id = "99999999999999999999";
+    const run: RunRecord = {
+      version: 2,
+      id,
+      label: "racer",
+      parentSessionId: "parent-sess-1",
+      cwd: tmp,
+      repoRoot: null,
+      access: "write",
+      background: true,
+      placement: "tab",
+      keepOpen: false,
+      model: { provider: "anthropic", model: "claude-sonnet-4-5", thinking: "low" },
+      continueFrom: null,
+      rex: { sessionId: "session:parent", windowId: "win:1", blockId: "blk:race" },
+      status: "running",
+      waiting: null,
+      sessionFile: null,
+      diagnostic: null,
+      createdAt: Date.now(),
+      finishedAt: null,
+    };
+    await writeRun(run);
+
+    let raceCancelPromise: Promise<RunRecord["status"]> | undefined;
+    let handle!: ActiveRun;
+    handle = attachToRun({
+      run,
+      events,
+      liveRuns: new Map(),
+      releaseSlot: () => {
+        // Invoked synchronously inside finalize() while run.status is still "running".
+        expect(run.status).toBe("running");
+        raceCancelPromise = handle.cancel();
+      },
+    });
+
+    await markTakenOver(id);
+    // Trigger checkDiskAndProcess via child_exited event as well in case fs.watch is coalesced.
+    events.changes.emit("blk:race", {
+      sessionId: "session:parent",
+      blockId: "blk:race",
+      name: "child_exited",
+      payload: {},
+    });
+
+    const outcome = await handle.done;
+    expect(outcome.run.status).toBe("taken_over");
+    expect(raceCancelPromise).toBeDefined();
+    expect(await raceCancelPromise).toBe("taken_over");
+    expect(await handle.cancel()).toBe("taken_over");
+    expect((await readRun(id)).status).toBe("taken_over");
   });
 });
