@@ -1,10 +1,10 @@
 # pi-rex-subagents
 
-`pi-rex-subagents` is a [Pi](https://pi.dev) extension that runs subagents as interactive Pi sessions inside [Rex](https://www.superlogical.com/rex).
+> **Looking for subagents across Claude Code, Codex, Pi, and Antigravity?** Start with [**rex-agents**](https://github.com/mattpjohnston/rex-agents) — the recommended cross-agent successor with persistent workers, remote Rex hosts, isolated worktrees, minimized floating drawers, and an optional zero-tool Pi watcher for background completions.
+
+`pi-rex-subagents` is a Pi-only extension that runs subagents as interactive Pi sessions inside [Rex](https://www.superlogical.com/rex).
 
 Each subagent opens as an unfocused Rex tab placed right next to the parent tab. You can watch the session in the Rex sidebar, type mid-turn to steer, answer dialogs, or run `/subagent-takeover` before interrupting with Escape to keep it as your own session. When a subagent finishes, it writes its final answer to disk and returns the result to the parent. Unfocused panes close automatically. If your cursor is inside the subagent pane when it finishes, the pane relabels to `✓ <label>`, stays open, notifies you, and returns its answer to the parent right away.
-
-For cross-agent delegation across Claude Code, Codex, Pi, and Antigravity, see [rex-agents](https://github.com/mattpjohnston/rex-agents).
 
 ## Why this design
 
