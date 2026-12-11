@@ -150,4 +150,13 @@ describe("worktree", () => {
     expect(existsSync(created.cwd)).toBe(true);
     expect(created.worktree.cwdNote).toContain("untracked-dir/nested");
   });
+
+  it("keeps a clean worktree on disk when finishWorktree is called with keepOpen", async () => {
+    const { worktree } = await createWorktree(repo, repo, "focused", "bbbbbbbbcccccccc");
+    const kept = await finishWorktree(worktree, { keepOpen: true });
+    expect(kept.removedAt).toBeUndefined();
+    expect(kept.keptReason).toBe("pane kept open (focused)");
+    expect(existsSync(worktree.path)).toBe(true);
+    expect(git(repo, ["branch", "--list", worktree.branch])).toContain(worktree.branch);
+  });
 });

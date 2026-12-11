@@ -398,4 +398,27 @@ console.log(JSON.stringify({}));
     await secondPromise;
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
+
+  it("offers Jump to Rex pane in /subagents picker for completed keptOpenForFocus runs", async () => {
+    await writeRun(
+      makeRun("fedcba9876543210", {
+        label: "focused-done",
+        status: "completed",
+        keepOpen: false,
+        keptOpenForFocus: true,
+      }),
+    );
+
+    const h = createHarness();
+    h.select
+      .mockImplementationOnce(async (_title: string, choices: string[]) => choices[0])
+      .mockImplementationOnce(async (_title: string, actions: string[]) => {
+        expect(actions).toContain("Jump to Rex pane");
+        return "Show run details";
+      });
+
+    await registerExtension(h.pi);
+    await h.commands.get("subagents")?.handler("", h.ctx);
+    expect(h.select).toHaveBeenCalledTimes(2);
+  });
 });

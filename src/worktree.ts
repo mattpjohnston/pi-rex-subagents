@@ -106,7 +106,10 @@ export async function createWorktree(
  * completely clean and holding no unmerged commits. If the subagent switched to another branch
  * with new commits, keeps the worktree and reports the actual branch.
  */
-export async function finishWorktree(worktree: WorktreeInfo): Promise<WorktreeInfo> {
+export async function finishWorktree(
+  worktree: WorktreeInfo,
+  options?: { keepOpen?: boolean },
+): Promise<WorktreeInfo> {
   try {
     const dirty = await git(worktree.path, ["status", "--porcelain", "--untracked-files=all"]);
     const tip = await git(worktree.path, ["rev-parse", "HEAD"]);
@@ -179,6 +182,15 @@ export async function finishWorktree(worktree: WorktreeInfo): Promise<WorktreeIn
         branch: worktree.branch,
         ...(origDiffStat ? { diffStat: origDiffStat } : {}),
         keptReason: `unmerged commits on branch ${worktree.branch}`,
+      };
+    }
+
+    if (options?.keepOpen) {
+      return {
+        ...worktree,
+        branch: branchLabel,
+        ...(diffStat ? { diffStat } : {}),
+        keptReason: "pane kept open (focused)",
       };
     }
 

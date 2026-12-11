@@ -62,7 +62,7 @@ async function handleWorktrees(
   for (const run of await listRuns()) {
     const wtPath = run.worktree?.path;
     if (!wtPath || !wtPaths.has(wtPath) || livePaths.has(wtPath)) continue;
-    if (isTerminal(run.status) && run.status !== "taken_over") continue;
+    if (isTerminal(run.status) && run.status !== "taken_over" && !run.keptOpenForFocus) continue;
     if (run.rex) {
       const obs = await observeProcess(run.rex);
       if (obs.process.state !== "exited") livePaths.add(wtPath);
@@ -342,6 +342,7 @@ export function registerCommands(
           selected.rex &&
           (isActive ||
             selected.keepOpen ||
+            selected.keptOpenForFocus ||
             selected.status === "taken_over" ||
             selected.status === "failed"),
         );

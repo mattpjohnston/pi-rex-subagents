@@ -805,6 +805,7 @@ export function attachToRun(options: {
         if (result && !taken) {
           run.sessionFile = result.sessionFile;
           run.model = result.model;
+          if (result.keptOpenForFocus) run.keptOpenForFocus = true;
         }
 
         if (taken && !result) {
@@ -828,7 +829,9 @@ export function attachToRun(options: {
         }
 
         if (run.worktree && run.status !== "taken_over") {
-          run.worktree = await finishWorktree(run.worktree);
+          run.worktree = await finishWorktree(run.worktree, {
+            keepOpen: Boolean(result?.keptOpenForFocus),
+          });
         }
         run.finishedAt = Date.now();
         await persistRun(false);

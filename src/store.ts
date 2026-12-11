@@ -106,6 +106,7 @@ export const RunRecord = Type.Object(
     background: Type.Boolean(),
     placement: Placement,
     keepOpen: Type.Boolean(),
+    keptOpenForFocus: Type.Optional(Type.Boolean()),
     model: ModelSettings,
     continueFrom: Type.Union([nonEmpty, Type.Null()]),
     continuedWorktree: Type.Optional(Type.Object({ path: nonEmpty, branch: nonEmpty }, strict)),
