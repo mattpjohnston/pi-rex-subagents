@@ -1,6 +1,6 @@
 {
   "name": "pi-rex-subagents",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "KISS Pi extension for running subagents as interactive Pi sessions in Rex tabs, splits, or floats",
   "keywords": [
     "agents",
@@ -31,8 +31,8 @@
     "test": "vitest run"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.5.0",
-    "@earendil-works/pi-coding-agent": "1.5.0",
+    "@earendil-works/pi-ai": "^1.9.1",
+    "@earendil-works/pi-coding-agent": "^1.9.1",
     "@types/node": "^26.6.6",
     "oxfmt": "^0.77.0",
     "oxlint": "^1.92.0",

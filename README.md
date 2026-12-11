@@ -1,66 +1,85 @@
 # pi-rex-subagents
 
-A lightweight [Pi](https://pi.dev) extension that runs subagents as real, interactive Pi sessions inside [Rex](https://www.superlogical.com/rex).
+`pi-rex-subagents` is a [Pi](https://pi.dev) extension that runs subagents as interactive Pi sessions inside [Rex](https://www.superlogical.com/rex).
 
-Each subagent opens quietly as an unfocused Rex tab in your current session. You can watch it live in Rex's sidebar, type mid-turn to steer, answer dialogs, or run `/subagent-takeover` before interrupting with Escape to keep it as your own session. When it finishes, it writes its final answer to disk, Rex closes the tab cleanly, and the parent gets the structured result.
+Each subagent opens as an unfocused Rex tab placed right next to the parent tab. You can watch the session in the Rex sidebar, type mid-turn to steer, answer dialogs, or run `/subagent-takeover` before interrupting with Escape to keep it as your own session. When a subagent finishes, it writes its final answer to disk and returns the result to the parent. Unfocused panes close automatically. If your cursor is inside the subagent pane when it finishes, the pane relabels to `✓ <label>`, stays open, notifies you, and returns its answer to the parent right away.
+
+For cross-agent delegation across Claude Code, Codex, Pi, and Antigravity, see [rex-agents](https://github.com/mattpjohnston/rex-agents).
 
 ## Why this design
 
-- **Quiet by default:** Subagents open as unfocused background tabs and close automatically on completion. The model never splits your active pane, pops floating overlays, or leaves dead terminals behind.
-- **Let Pi be Pi:** Subagents are fresh Pi processes with full TUI, saved sessions, OSC 7501 status, and `--fork` continuation. Multiple foreground calls in one turn run in parallel automatically and return one cohesive parent answer.
-- **Let Rex be Rex:** Waiting dots, Activity view, desktop notifications, automatic tab cleanup on exit (and retention on quick startup crashes), and pane capture/navigation all use Rex natively. Tool outputs include Rex `session` and `block` IDs so Pi can also use the native Rex skill (`rex __internal skill`) when you ask for layout changes.
-- **Worktrees for parallel writers:** Pass `worktree: true` to run multiple writers on the same git repository at once in isolated worktrees. Clean, empty worktrees are removed automatically; worktrees with changes or commits are kept with a `git diff --stat` summary.
-- **Flat and event-driven:** Depth 1 (no nested subagent trees), zero background polling loops when idle, and a quiet 1-line renderer for background deliveries (`Ctrl+O` to expand raw output).
+- **Quiet panes that respect your focus.** New tabs open unfocused and adjacent to the parent tab via `session.move_window`, and close automatically when finished. If you are focused inside a subagent pane at completion, it relabels to `✓ <label>` and stays open while the parent receives the result immediately.
+- **Safe layout fallbacks.** Requesting `split` falls back to an adjacent tab if the parent pane is narrower than 120 columns or the parent window already has 3 or more tiled blocks. Requesting `float` opens a minimized floating drawer so it never covers the parent pane, falls back to an adjacent tab if the window already has a floating layer, and expands when you run `/subagents go` or `rex/next_waiting.lua`.
+- **Native Pi sessions.** Subagents are full Pi processes with TUI, saved transcripts, OSC 7501 status, and `--fork` continuation. Multiple foreground calls in one turn run in parallel and return one combined parent answer.
+- **Native Rex integration.** Waiting dots, Activity view, desktop notifications, automatic tab cleanup on exit, retention on startup crashes, and pane navigation all use Rex directly. Tool outputs include Rex `session` and `block` IDs so Pi can inspect or arrange panes with the Rex CLI.
+- **Isolated git worktrees for parallel writers.** Pass `worktree: true` to run multiple writers on the same repository in isolated worktrees. Clean, empty worktrees are removed automatically. Worktrees with commits or uncommitted changes stay on disk with a `git diff --stat` summary.
+- **Flat and event-driven.** Delegation stays at depth 1 with no nested subagent trees, zero polling loops when idle, and a single-line renderer for background deliveries. Press `Ctrl+O` to expand raw output.
 
 ## Requirements
 
-- Pi 1.5.0+ running inside a local Rex terminal (detected via `rex whoami --json`, with `REX_BLOCK` used as fallback anchor for `split`/`float`).
-- `git` (optional, required for `worktree: true`).
+Verify these prerequisites before using the extension:
+
+- Pi 1.5.0 or later running inside a local Rex terminal, detected via `rex whoami --json` with `REX_BLOCK` as a fallback anchor for `split` and `float`.
+- `git`, required only when you pass `worktree: true`.
 
 ## Tools
 
 ### `subagent`
 
-| Input                           | Meaning                                                                                                                                                                                                                    |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `task`                          | Complete, standalone task prompt (required).                                                                                                                                                                               |
-| `label`                         | Display name for the Rex tab.                                                                                                                                                                                              |
-| `cwd`                           | Working directory (defaults to parent's).                                                                                                                                                                                  |
-| `worktree`                      | Create an isolated git worktree at `<repo>.worktrees/<label>-<id>` on branch `subagent/<label>-<id>` from `HEAD` (without parent uncommitted edits).                                                                       |
-| `access`                        | `"write"` (default, full tools), `"inspect"` (full tools including bash/MCP except `edit`/`write`; runs in parallel freely), or `"read"` (`read,grep,find,ls` only, `--no-mcp`; keeps extensions/custom providers loaded). |
-| `background`                    | Return immediately so you can keep chatting while a long task runs; finished results arrive cleanly in-loop or coalesced when idle.                                                                                        |
-| `placement`                     | Optional `"tab"` (default), `"split"`, `"float"`, or `"detached"` — only set when you explicitly ask for that layout (always closes on exit).                                                                              |
-| `continueFrom`                  | Fork a previous finished run's saved session (`--fork`), resuming inside its kept worktree when present.                                                                                                                   |
-| `provider`, `model`, `thinking` | Optional overrides (defaults inherited from parent).                                                                                                                                                                       |
+| Input                           | Meaning                                                                                                                                                                                                             |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `task`                          | Complete, standalone task prompt. Required.                                                                                                                                                                         |
+| `label`                         | Display name for the Rex pane and tab.                                                                                                                                                                              |
+| `cwd`                           | Working directory. Defaults to the parent working directory.                                                                                                                                                        |
+| `worktree`                      | Create an isolated git worktree at `<repo>.worktrees/<label>-<id>` on branch `subagent/<label>-<id>` from `HEAD`, without parent uncommitted edits.                                                                 |
+| `access`                        | `"write"` for full tools by default, `"inspect"` for full tools except `edit` and `write`, or `"read"` for `read,grep,find,ls` with `--no-mcp` while keeping extensions and custom providers loaded.                |
+| `background`                    | Return immediately so you can keep chatting while a long task runs. Finished results arrive in-loop or coalesced when idle.                                                                                         |
+| `placement`                     | Optional `"tab"` by default, `"split"` with adjacent-tab fallback under 120 columns or 3 or more tiled blocks, `"float"` starting minimized with adjacent-tab fallback if a floating layer exists, or `"detached"`. |
+| `continueFrom`                  | Fork a previous finished run with `--fork`, resuming inside its kept worktree when present.                                                                                                                         |
+| `provider`, `model`, `thinking` | Optional overrides. Defaults are inherited from the parent.                                                                                                                                                         |
 
 ### `subagent_control`
 
-- `list`: Lists this session's subagents, status, waiting state, worktrees, and Rex IDs.
-- `wait`: Blocks until the named `runIds` finish (or `timeoutSeconds` elapses) and returns their results without duplicate delivery later.
-- `cancel`: Stops a running subagent (never kills a taken-over session).
+Use `subagent_control` to inspect or manage runs in the current session:
+
+- `list` returns this session's subagents, status, waiting state, worktrees, and Rex IDs.
+- `wait` blocks until the named `runIds` finish or `timeoutSeconds` elapses, and returns their results without duplicate delivery later.
+- `cancel` stops a running subagent and never kills a taken-over session.
 
 ## Commands
 
-- `/subagents` — Open an interactive picker for this session's subagents (jump to Rex pane, cancel, or inspect details).
-- `/subagents go <label|id>` — Jump to a subagent's pane (or reattach a detached one as a split).
-- `/subagents go next` — Jump to the oldest waiting terminal across all Rex sessions.
-- `/subagents cancel <label|id>` — Cancel a running subagent.
-- `/subagents worktrees` — List and remove leftover `subagent/*` worktrees for this repository.
-- `/subagents clear` — Close any finished panes left open (`keepOpen: true` in config or failed runs).
-- `/subagent-takeover` (inside a subagent pane) — Claim ownership so the session stays open and stops reporting back.
+Run these slash commands from Pi:
 
-## Rex key binding
+- `/subagents` opens an interactive picker for this session's subagents to jump to a Rex pane, cancel a run, or inspect details.
+- `/subagents go <label|id>` jumps to a subagent pane, expands it if it is a minimized floating drawer, or reattaches a detached pane as a split.
+- `/subagents go next` jumps to the oldest waiting terminal across all Rex sessions.
+- `/subagents cancel <label|id>` cancels a running subagent.
+- `/subagents worktrees` lists and removes leftover `subagent/*` worktrees for this repository.
+- `/subagents clear` closes finished panes left open by `keepOpen: true` or failed runs.
+- `/subagent-takeover` runs inside a subagent pane to claim ownership so the session stays open and stops reporting back.
 
-`rex/next_waiting.lua` uses Rex's native `program_status` (no filesystem scraping) to jump to the oldest blocked terminal in any session, and cycles to the next waiting terminal if you're already on the oldest one:
+## Rex setup
+
+Add `rex/next_waiting.lua` and optional session resume trust rules to `~/.config/rex/init.lua`. `rex/next_waiting.lua` reads Rex's native `program_status` to jump to the oldest blocked terminal in any session, expands minimized floating drawers before focusing, and cycles to the next waiting terminal if you are already on the oldest one.
 
 ```lua
 dofile("/path/to/pi-rex-subagents/rex/next_waiting.lua")
 rex.bind("ctrl+shift+n", "subagents_next_waiting")
+
+if type(rex.set) == "function" then
+  rex.set("resume.trust.pi.dir", { "~/Code", "~/repos" })
+end
+```
+
+The `if type(rex.set) == "function"` guard keeps `init.lua` compatible with older Rex releases and turns on automatic Pi session resume in Rex 1.0.2 and later. Reload Rex after saving:
+
+```sh
+rex config reload
 ```
 
 ## Configuration
 
-Optional `~/.pi/agent/subagents/config.json` (user preferences only — not controllable by the LLM):
+Create `~/.pi/agent/subagents/config.json` to set user preferences. The model cannot override these fields.
 
 ```json
 {
@@ -71,13 +90,15 @@ Optional `~/.pi/agent/subagents/config.json` (user preferences only — not cont
 }
 ```
 
-`placement` may be `"tab"` (default), `"split"`, `"float"`, or `"detached"`.
+`placement` may be `"tab"`, `"split"`, `"float"`, or `"detached"`. The default is `"tab"`.
 
-Set `PI_SUBAGENTS_STATE_DIR`, `PI_SUBAGENTS_PI`, or `PI_SUBAGENTS_REX` to override paths.
+Set `PI_SUBAGENTS_STATE_DIR`, `PI_SUBAGENTS_PI`, or `PI_SUBAGENTS_REX` to override default paths.
 
 ## Development
 
+Run the full check suite from the repository root:
+
 ```sh
 pnpm install
-scripts/check.sh
+./scripts/check.sh
 ```
