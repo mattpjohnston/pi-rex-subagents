@@ -1,6 +1,6 @@
 # pi-rex-subagents
 
-> **Looking for subagents across Claude Code, Codex, Pi, and Antigravity?** Start with [**rex-agents**](https://github.com/mattpjohnston/rex-agents) — the recommended cross-agent successor with persistent workers, remote Rex hosts, isolated worktrees, minimized floating drawers, and an optional zero-tool Pi watcher for background completions.
+> **Looking for subagents across Claude Code, Codex, Pi, Antigravity, OpenCode, and Copilot CLI?** Start with [**rex-agents**](https://github.com/mattpjohnston/rex-agents): the recommended cross-agent successor with persistent workers, remote Rex hosts, isolated worktrees, minimized floating drawers, and an optional zero-tool Pi watcher for background completions.
 
 `pi-rex-subagents` is a Pi-only extension that runs subagents as interactive Pi sessions inside [Rex](https://www.superlogical.com/rex).
 
