@@ -97,7 +97,8 @@ if (args[0] === "block" && args[1] === "call" && args[6] === "process") {
     console.log(JSON.stringify({ last_exit: { exit_code: state === "crash" ? 1 : 0 } }));
   } else if (state === "complete") {
     const runsDir = ${JSON.stringify(join(tmp, "state", "runs"))};
-    const done = fs.existsSync(runsDir) && fs.readdirSync(runsDir).some((id) =>
+    const ids = fs.existsSync(runsDir) ? fs.readdirSync(runsDir) : [];
+    const done = ids.length > 0 && ids.every((id) =>
       fs.existsSync(runsDir + "/" + id + "/result.json")
     );
     console.log(JSON.stringify(done ? { last_exit: { exit_code: 0 } } : { child: { pid: 999999 } }));
