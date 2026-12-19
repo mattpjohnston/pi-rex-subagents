@@ -316,6 +316,17 @@ describe("delivery & outcomes", () => {
     ).render(80);
     expect(ctrlWaitRes.join("\n")).toContain("1 returned · 1 omitted · 1 running");
 
+    const partialWait = renderControlResult(
+      {
+        content: [{ type: "text", text: "answer\n\nwait error: r2" }],
+        details: { operation: "wait", runIds: ["r1"], failedReads: ["r2"] },
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(partialWait.join("\n")).toContain("✗ 1 returned · 1 unreadable");
+
     const ctrlCancelRes = renderControlResult(
       {
         content: [{ type: "text", text: "Cancelled run r1 (worker)." }],

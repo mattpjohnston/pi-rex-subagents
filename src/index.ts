@@ -39,6 +39,7 @@ import {
   listRuns,
   readResult,
   readRun,
+  runPaths,
   writeRun,
   type ResultFile,
   type RunRecord,
@@ -327,6 +328,7 @@ export interface ControlToolDetails {
   runs?: { runId: string; label: string; status: RunRecord["status"] }[];
   outcome?: RunRecord["status"];
   label?: string;
+  failedReads?: string[];
   overflowed?: string[];
   stillRunning?: string[];
 }
@@ -396,14 +398,15 @@ export const renderControlResult: NonNullable<
       ];
     }
     const returned = details.runIds?.length ?? 0;
+    const failedCount = details.failedReads?.length ?? 0;
     const overflowCount = details.overflowed?.length ?? 0;
     const runningCount = details.stillRunning?.length ?? 0;
     const parts = [`${returned} returned`];
+    if (failedCount > 0) parts.push(`${failedCount} unreadable`);
     if (overflowCount > 0) parts.push(`${overflowCount} omitted`);
     if (runningCount > 0) parts.push(`${runningCount} running`);
-    return [
-      `  ${theme.fg("success", "✓")} ${theme.fg("muted", clipPlain(parts.join(" · "), Math.max(1, inner - 2)))}`,
-    ];
+    const icon = failedCount ? theme.fg("error", "✗") : theme.fg("success", "✓");
+    return [`  ${icon} ${theme.fg("muted", clipPlain(parts.join(" · "), Math.max(1, inner - 2)))}`];
   });
 };
 
@@ -472,8 +475,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       if (delivered.has(run.id) || inflight.has(run.id) || suppressedDeliveries.has(run.id)) {
         continue;
       }
-      const result = await readResult(run.id).catch(() => null);
-      ready.push({ run, result });
+      try {
+        ready.push({ run, result: await readResult(run.id) });
+      } catch (error) {
+        const diagnostic = `Cannot read ${runPaths(run.id).result}: ${errorText(error)}`;
+        ready.push({ run: { ...run, diagnostic }, result: null });
+      }
     }
     if (ready.length === 0) return null;
     const packed = packBatchResults(ready);
@@ -884,6 +891,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         string,
         { run: RunRecord; result: Awaited<ReturnType<typeof readResult>> }
       >();
+      const readErrors = new Map<string, string>();
       while (doneItems.size < ids.length && Date.now() < deadline && !signal?.aborted) {
         for (const id of ids) {
           if (doneItems.has(id)) continue;
@@ -893,13 +901,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
               doneItems.set(id, { run, result: await readResult(id) });
             }
           } catch (error) {
-            return {
-              content: [{ type: "text" as const, text: `wait error: ${errorText(error)}` }],
-              details: { operation: "wait" as const, runIds: [...doneItems.keys()] },
-            };
+            readErrors.set(id, errorText(error));
           }
         }
-        if (doneItems.size === ids.length) break;
+        if (readErrors.size || doneItems.size === ids.length) break;
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
         await delay(Math.min(400, remaining), undefined, { signal }).catch(() => undefined);
@@ -907,8 +912,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
       const packed = packBatchResults(ids.flatMap((id) => doneItems.get(id) ?? []));
       const overflowed = ids.filter((id) => doneItems.has(id) && !packed.runIds.includes(id));
-      const stillRunning = ids.filter((id) => !doneItems.has(id));
-      const notes: string[] = [];
+      const stillRunning = ids.filter((id) => !doneItems.has(id) && !readErrors.has(id));
+      const notes = Array.from(readErrors, ([id, message]) => `wait error: ${id}: ${message}`);
       if (overflowed.length > 0) {
         notes.push(
           `Finished but omitted due to output limit: ${overflowed.join(", ")}. Their results will arrive automatically.`,
@@ -920,14 +925,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           `Still running: ${stillRunning.join(", ")}. Their results will arrive automatically.`,
         );
       }
-      const suffix = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
+      const summary = packed.content || (readErrors.size ? "" : "No runs finished yet.");
       return {
         content: [
-          { type: "text" as const, text: (packed.content || "No runs finished yet.") + suffix },
+          { type: "text" as const, text: [summary, notes.join("\n")].filter(Boolean).join("\n\n") },
         ],
         details: {
           operation: "wait" as const,
           runIds: packed.runIds,
+          ...(readErrors.size ? { failedReads: [...readErrors.keys()] } : {}),
           ...(overflowed.length > 0 ? { overflowed } : {}),
           ...(stillRunning.length > 0 ? { stillRunning } : {}),
         },

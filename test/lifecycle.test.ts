@@ -10,7 +10,7 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import registerExtension from "../src/index.ts";
 import { RESULTS_TYPE } from "../src/launch.ts";
-import { readRun, writeResult, writeRun, type RunRecord } from "../src/store.ts";
+import { readRun, runPaths, writeResult, writeRun, type RunRecord } from "../src/store.ts";
 import { createWorktree } from "../src/worktree.ts";
 
 let tmp: string;
@@ -358,6 +358,57 @@ console.log(JSON.stringify({}));
     await expect(access(worktree.path)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readRun(other.id)).toEqual(other);
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+  });
+
+  it("returns completed answers around a wait error and leaves the unread result pending", async () => {
+    const ids = ["aaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccc"] as const;
+    for (const id of ids) {
+      const run = makeRun(id, { background: true, status: "completed", finishedAt: Date.now() });
+      await writeRun(run);
+      await writeResult({
+        version: 2,
+        runId: id,
+        outcome: "completed",
+        assistantText: "answer-" + id,
+        stopReason: "stop",
+        reason: null,
+        sessionFile: null,
+        model: run.model,
+        finishedAt: Date.now(),
+      });
+    }
+    const [first, broken, last] = ids;
+    await writeFile(runPaths(broken).result, "{");
+    const h = createHarness();
+    await registerExtension(h.pi);
+    const reply = await h.tools
+      .get("subagent_control")
+      ?.execute(
+        "wait-error",
+        { operation: "wait", runIds: ids, timeoutSeconds: 1 },
+        undefined,
+        undefined,
+        h.ctx as never,
+      );
+    const text = reply?.content.map((part) => ("text" in part ? part.text : "")).join("\n");
+    expect(text).toContain("answer-" + first);
+    expect(text).toContain("answer-" + last);
+    expect(text).toContain("wait error");
+    expect(text).toContain(broken);
+    expect(text).not.toContain("Still running");
+    expect(reply?.details).toMatchObject({ runIds: [first, last], failedReads: [broken] });
+    h.branch.push({
+      type: "message",
+      message: { role: "toolResult", toolName: "subagent_control", details: reply?.details },
+    });
+    expect(await h.emit("turn_end", { entries: [], outcome: "completed" })).toMatchObject({
+      entries: [
+        {
+          details: { runIds: [broken] },
+          content: expect.stringContaining(runPaths(broken).result),
+        },
+      ],
+    });
   });
 
   it("reports actual cancel outcome in subagent_control and /subagents cancel when cancel fails or races", async () => {
