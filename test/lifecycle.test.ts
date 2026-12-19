@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -39,6 +39,18 @@ function makeRun(id: string, overrides: Partial<RunRecord> = {}): RunRecord {
     finishedAt: null,
     ...overrides,
   };
+}
+
+async function createRepo() {
+  const repo = join(tmp, "repo-wt-cmd");
+  await mkdir(repo);
+  execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
+  execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
+  execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
+  await writeFile(join(repo, "a.txt"), "hi\n");
+  execFileSync("git", ["-C", repo, "add", "."]);
+  execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
+  return repo;
 }
 
 function createHarness() {
@@ -184,7 +196,7 @@ afterEach(async () => {
 });
 
 describe("lifecycle & cancel reporting", () => {
-  it("reconciles stale/crashed non-background runs on session_start while keeping live ones", async () => {
+  async function useReconcileRex() {
     const rexScript = join(tmp, "fake-rex-reconcile");
     await writeFile(
       rexScript,
@@ -213,7 +225,10 @@ console.log(JSON.stringify({}));
     );
     await chmod(rexScript, 0o755);
     process.env.PI_SUBAGENTS_REX = rexScript;
+  }
 
+  it("reconciles stale/crashed non-background runs on session_start while keeping live ones", async () => {
+    await useReconcileRex();
     const deadRunning = makeRun("aaaaaaaaaaaaaaaaaaaa", {
       rex: { sessionId: "session:p", windowId: "win:1", blockId: "blk:dead00" },
       status: "running",
@@ -258,6 +273,90 @@ console.log(JSON.stringify({}));
     expect((await readRun(staleQueued.id)).status).toBe("failed");
     expect((await readRun(stillLive.id)).status).toBe("running");
 
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+  });
+
+  it("recovers a focused foreground answer while its child and clean worktree remain open", async () => {
+    await useReconcileRex();
+    const repo = await createRepo();
+    const id = "11111111111111110001";
+    const { cwd, worktree } = await createWorktree(repo, repo, "focused", id);
+    const run = makeRun(id, {
+      cwd,
+      worktree,
+      repoRoot: worktree.path,
+      rex: { sessionId: "session:p", windowId: "win:1", blockId: "blk:live00" },
+      waiting: { kind: "input", title: "Answer", since: 150 },
+    });
+    const result = {
+      version: 2,
+      runId: id,
+      outcome: "completed",
+      assistantText: "done",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: "/tmp/focused.jsonl",
+      model: { ...run.model, model: "changed" },
+      keptOpenForFocus: true,
+      finishedAt: Date.now(),
+    } as const;
+    await writeRun(run);
+    await writeResult(result);
+    const other = makeRun("22222222222222220002", {
+      parentSessionId: "other-parent",
+      rex: run.rex,
+    });
+    await writeRun(other);
+    await writeResult({ ...result, runId: other.id });
+    const h = createHarness();
+    await registerExtension(h.pi);
+    await h.emit("session_start", { type: "session_start", reason: "resume" });
+    expect(await readRun(id)).toMatchObject({
+      status: "completed",
+      keptOpenForFocus: true,
+      waiting: null,
+      sessionFile: result.sessionFile,
+      model: result.model,
+      finishedAt: result.finishedAt,
+      worktree: { keptReason: "pane kept open (focused)" },
+    });
+    await access(worktree.path);
+    expect(await readRun(other.id)).toEqual(other);
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+  });
+
+  it("finalizes orphaned queued background worktrees only for this parent", async () => {
+    const repo = await createRepo();
+    const id = "11111111111111110001";
+    const { cwd, worktree } = await createWorktree(repo, repo, "queued", id);
+    const run = makeRun(id, {
+      cwd,
+      worktree,
+      repoRoot: worktree.path,
+      background: true,
+      status: "queued",
+      rex: null,
+      waiting: { kind: "input", title: "Answer", since: 150 },
+    });
+    await writeRun(run);
+    const other = makeRun("22222222222222220002", {
+      parentSessionId: "other-parent",
+      background: true,
+      status: "queued",
+      rex: null,
+    });
+    await writeRun(other);
+    const h = createHarness();
+    await registerExtension(h.pi);
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+    expect(await readRun(id)).toMatchObject({
+      status: "failed",
+      diagnostic: "Parent exited before launch",
+      waiting: null,
+      worktree: { removedAt: expect.any(Number) },
+    });
+    await expect(access(worktree.path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readRun(other.id)).toEqual(other);
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
   });
 
@@ -612,15 +711,7 @@ console.log(JSON.stringify({}));
   });
 
   it("/subagents worktrees checks live Rex processes instead of treating exited taken_over runs as running", async () => {
-    const repo = join(tmp, "repo-wt-cmd");
-    await mkdir(repo);
-    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
-    execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
-    execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
-    await writeFile(join(repo, "a.txt"), "hi\n");
-    execFileSync("git", ["-C", repo, "add", "."]);
-    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
-
+    const repo = await createRepo();
     const deadWt = await createWorktree(repo, repo, "exited-wt", "11111111111111110001");
     const liveWt = await createWorktree(repo, repo, "live-wt", "22222222222222220002");
 

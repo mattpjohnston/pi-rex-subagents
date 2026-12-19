@@ -535,19 +535,20 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const reconcileRuns = async (ctx: ExtensionContext) => {
     const sessionId = ctx.sessionManager.getSessionId();
     for (const run of await listRuns()) {
+      if (run.parentSessionId !== sessionId) continue;
       if (isTerminal(run.status) || liveRuns.has(run.id)) continue;
 
+      if (!run.rex) {
+        run.status = "failed";
+        run.diagnostic = "Parent exited before launch";
+        run.waiting = null;
+        if (run.worktree) run.worktree = await finishWorktree(run.worktree);
+        run.finishedAt = Date.now();
+        await writeRun(run);
+        continue;
+      }
+
       if (!run.background) {
-        if (!run.rex) {
-          if (run.parentSessionId !== sessionId) continue;
-          run.status = "failed";
-          run.diagnostic = "Parent exited before launch";
-          run.waiting = null;
-          if (run.worktree) run.worktree = await finishWorktree(run.worktree);
-          run.finishedAt = Date.now();
-          await writeRun(run);
-          continue;
-        }
         if (await isTakenOver(run.id)) {
           run.status = "taken_over";
           run.waiting = null;
@@ -556,7 +557,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           continue;
         }
         const obs = await observeProcess(run.rex);
-        if (obs.process.state !== "exited") continue;
 
         let result: ResultFile | null = null;
         let resultError: unknown;
@@ -565,8 +565,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         } catch (error) {
           resultError = error;
         }
+        if (obs.process.state !== "exited" && !result?.keptOpenForFocus) continue;
         run.waiting = null;
         if (result) {
+          if (result.keptOpenForFocus) run.keptOpenForFocus = true;
           run.sessionFile = result.sessionFile;
           run.model = result.model;
           run.status = result.outcome;
@@ -580,20 +582,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
             ? `Exited without writing a result.\nLast terminal lines:\n${tail}`
             : "Exited without writing a result.";
         }
-        if (run.worktree) run.worktree = await finishWorktree(run.worktree);
-        run.finishedAt = Date.now();
+        if (run.worktree) {
+          run.worktree = await finishWorktree(run.worktree, {
+            keepOpen: Boolean(result?.keptOpenForFocus),
+          });
+        }
+        run.finishedAt = result?.finishedAt ?? Date.now();
         await writeRun(run);
         continue;
       }
 
-      if (run.parentSessionId !== sessionId) continue;
-      if (!run.rex) {
-        run.status = "failed";
-        run.diagnostic = "Parent exited before launch";
-        run.finishedAt = Date.now();
-        await writeRun(run);
-        continue;
-      }
       let releaseRepo: (() => void) | undefined;
       if (run.access === "write" && !run.worktree && run.repoRoot) {
         const repoKey = run.repoRoot;
