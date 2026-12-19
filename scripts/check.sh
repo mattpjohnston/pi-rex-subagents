@@ -22,10 +22,12 @@ run typecheck pnpm -s typecheck
 run lint pnpm -s lint
 run fmt:check pnpm -s fmt:check
 run test pnpm -s test
-bare=$(mktemp -d)
+bare=$(mktemp -d) || exit 1
+trap 'rm -rf "$bare"' EXIT
 # pnpm's node is a shim that needs pnpm on PATH, so link the binary it runs.
-ln -s "$(node -p process.execPath)" "$bare/node"
-ln -s "$(command -v git)" "$bare/git"
-run "test (no rex or pi on PATH)" env PATH="$bare:/usr/bin:/bin:/usr/sbin:/sbin" node node_modules/vitest/vitest.mjs run
-rm -rf "$bare"
+ln -s "$(node -p process.execPath)" "$bare/node" || exit 1
+for tool in git ls sh; do
+  ln -s "$(command -v "$tool")" "$bare/$tool" || exit 1
+done
+run "test (no rex or pi on PATH)" env PATH="$bare" node node_modules/vitest/vitest.mjs run
 exit $fail
