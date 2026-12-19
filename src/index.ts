@@ -24,9 +24,11 @@ import {
   launchSubagent,
   packBatchResults,
   RESULTS_TYPE,
+  resultProblem,
   sanitizeLabel,
   type ActiveRun,
   type BatchSummary,
+  type DeliveryBatch,
   type LaunchStageInfo,
 } from "./launch.ts";
 import { registerReporter } from "./reporter.ts";
@@ -37,6 +39,7 @@ import {
   isTakenOver,
   isTerminal,
   listRuns,
+  readConfig,
   readResult,
   readRun,
   runPaths,
@@ -54,6 +57,7 @@ const ANSI_RE = /\x1b\[[0-9;]*m/g;
 interface ResultsDetails {
   runIds: string[];
   summaries?: BatchSummary[];
+  full?: boolean;
 }
 
 export interface SubagentToolDetails {
@@ -194,21 +198,27 @@ function makeTextComponent(buildLines: (width: number) => string[]) {
 export const renderSubagentResults: MessageRenderer<ResultsDetails> = (message, options, theme) => {
   const summaries = message.details?.summaries ?? [];
   const count = summaries.length || message.details?.runIds?.length || 1;
-  const list = summaries.length
-    ? summaries.map((s) => `${s.label} (${s.status})`).join(", ")
-    : `${count} run(s)`;
+  const expanded = options.expanded || message.details?.full;
+  const problem = summaries.find((s) => s.problem);
+  const list = problem
+    ? `${sanitizeLabel(problem.label, problem.runId)} (${problem.status}): ${problem.problem}${count > 1 ? ` · +${count - 1} more` : ""}`
+    : summaries.length
+      ? summaries.map((s) => `${sanitizeLabel(s.label, s.runId)} (${s.status})`).join(", ")
+      : `${count} run(s)`;
   const pad = " ".repeat(Math.max(0, options.outputPad));
-  const hint = options.expanded ? "" : ` (${options.keyHint("app.tools.expand", "to expand")})`;
+  const hint = expanded ? "" : ` (${options.keyHint("app.tools.expand", "to expand")})`;
   const hintCols = visibleWidth(hint);
 
   return makeTextComponent((width) => {
     const innerWidth = Math.max(1, width - pad.length * 2);
-    const headerPlain = `↳ subagents finished: ${list}`;
-    const showHint = !options.expanded && innerWidth > hintCols + 8;
+    const headerPlain = problem ? `✗ ${list}` : `↳ subagents finished: ${list}`;
+    const showHint = !expanded && innerWidth > hintCols + (problem ? visibleWidth(headerPlain) : 8);
     const headerBudget = showHint ? innerWidth - hintCols : innerWidth;
     const clipped = clipPlain(headerPlain, headerBudget);
-    const lines = [`${pad}${theme.fg("muted", clipped)}${showHint ? hint : ""}`];
-    if (!options.expanded) return lines;
+    const lines = [
+      `${pad}${theme.fg(problem ? "error" : "muted", clipped)}${showHint ? hint : ""}`,
+    ];
+    if (!expanded) return lines;
 
     const raw =
       typeof message.content === "string"
@@ -328,6 +338,7 @@ export interface ControlToolDetails {
   runs?: { runId: string; label: string; status: RunRecord["status"] }[];
   outcome?: RunRecord["status"];
   label?: string;
+  summaries?: BatchSummary[];
   failedReads?: string[];
   overflowed?: string[];
   stillRunning?: string[];
@@ -405,8 +416,18 @@ export const renderControlResult: NonNullable<
     if (failedCount > 0) parts.push(`${failedCount} unreadable`);
     if (overflowCount > 0) parts.push(`${overflowCount} omitted`);
     if (runningCount > 0) parts.push(`${runningCount} running`);
-    const icon = failedCount ? theme.fg("error", "✗") : theme.fg("success", "✓");
-    return [`  ${icon} ${theme.fg("muted", clipPlain(parts.join(" · "), Math.max(1, inner - 2)))}`];
+    const failed = details.summaries?.find((s) => s.problem || s.status !== "completed");
+    const problem = failed
+      ? `${sanitizeLabel(failed.label, failed.runId)} (${failed.status})${failed.problem ? `: ${failed.problem}` : ""}`
+      : rawText
+          .split("\n")
+          .find((line) => line.startsWith("wait error:") || line.startsWith("wait refused:"));
+    const icon = failedCount || problem ? theme.fg("error", "✗") : theme.fg("success", "✓");
+    const lines = [
+      `  ${icon} ${theme.fg("muted", clipPlain(parts.join(" · "), Math.max(1, inner - 2)))}`,
+    ];
+    if (problem) lines.push(`  ${theme.fg("error", clipPlain(problem, inner))}`);
+    return lines;
   });
 };
 
@@ -424,12 +445,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
   pi.registerMessageRenderer<ResultsDetails>(RESULTS_TYPE, renderSubagentResults);
 
+  const { piNotifications, piAutoWake } = await readConfig();
   const events = new RexEvents();
   const gate = new ConcurrencyGate();
   const liveRuns = new Map<string, ActiveRun>();
   const pendingRuns = new Map<string, LaunchStageInfo>();
   const reservedRepos = new Map<string, { id: string; label: string }>();
   const deliveries = createDeliveryGate();
+  const activeWaits = new Set<Set<string>>();
   const suppressedDeliveries = new Set<string>();
   let context: ExtensionContext | undefined;
   let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -440,18 +463,27 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       ...[...liveRuns.values()].map((entry) => ({
         waiting: Boolean(entry.run.waiting),
         createdAt: entry.run.createdAt,
-        line: statusLine(entry.run),
+        line: sanitizeLabel(entry.run.label, entry.run.id),
       })),
       ...[...pendingRuns.values()].map((info) => ({
         waiting: false,
         createdAt: info.createdAt,
-        line: `${sanitizeLabel(info.label, info.id)} [${info.worktree ? "worktree" : info.access}] ${info.stage}`,
+        line: `${sanitizeLabel(info.label, info.id)} ${info.stage}`,
       })),
-    ]
-      .sort((a, b) => Number(b.waiting) - Number(a.waiting) || a.createdAt - b.createdAt)
-      .slice(0, 15)
-      .map((entry) => entry.line);
-    context.ui.setWidget("subagents", lines.length ? lines : undefined);
+    ].sort((a, b) => Number(b.waiting) - Number(a.waiting) || a.createdAt - b.createdAt);
+    const waiting = lines.filter((entry) => entry.waiting).length;
+    const labels = lines
+      .slice(0, 3)
+      .map((entry) => clipPlain(entry.line, 20))
+      .join(", ");
+    const extra = lines.length > 3 ? ` +${lines.length - 3}` : "";
+    const line = `Subagents · ${lines.length} active · ${waiting} waiting · ${labels}${extra}`;
+    if (!lines.length) context.ui.setWidget("subagents", undefined);
+    else if (context.mode === "tui") {
+      context.ui.setWidget("subagents", () =>
+        makeTextComponent((width) => [clipPlain(line, width)]),
+      );
+    } else context.ui.setWidget("subagents", [line]);
   };
 
   const notifyWaiting = (run: RunRecord) => {
@@ -477,17 +509,25 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         continue;
       }
       try {
-        ready.push({ run, result: await readResult(run.id) });
+        const result = await readResult(run.id);
+        if (!result && run.status === "completed") {
+          ready.push({
+            run: { ...run, diagnostic: `Missing result: ${runPaths(run.id).result}` },
+            result,
+          });
+        } else ready.push({ run, result });
       } catch (error) {
         const diagnostic = `Cannot read ${runPaths(run.id).result}: ${errorText(error)}`;
         ready.push({ run: { ...run, diagnostic }, result: null });
       }
     }
     if (ready.length === 0) return null;
-    const packed = packBatchResults(ready);
+    // A wait can start while the filesystem reads above are pending.
+    const available = ready.filter(({ run }) => ![...activeWaits].some((ids) => ids.has(run.id)));
+    const packed = packBatchResults(available);
     if (packed.runIds.length === 0) return null;
     for (const id of packed.runIds) inflight.add(id);
-    return { ...packed, hasMore: packed.runIds.length < ready.length };
+    return { ...packed, hasMore: packed.runIds.length < available.length };
   };
 
   const scheduleDelivery = () => {
@@ -498,21 +538,24 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }, coalesceDelayMs());
   };
 
+  const resultMessage = (batch: DeliveryBatch) => ({
+    customType: RESULTS_TYPE,
+    content: batch.content,
+    display:
+      piNotifications !== "silent" ||
+      batch.summaries.some((s) => s.status !== "completed" || s.problem),
+    details: { runIds: batch.runIds, summaries: batch.summaries, full: piNotifications === "full" },
+  });
+
   const deliverPending = createPendingDeliverer({
     gate: deliveries,
     collect: collectPendingLocked,
-    send: (_ctx, batch, triggerTurn) => {
-      pi.sendMessage(
-        {
-          customType: RESULTS_TYPE,
-          content: batch.content,
-          display: true,
-          details: { runIds: batch.runIds, summaries: batch.summaries },
-        },
-        { triggerTurn, deliverAs: "followUp" },
-      );
+    send: (ctx, batch, triggerTurn) => {
+      pi.sendMessage(resultMessage(batch), {
+        triggerTurn: triggerTurn && piAutoWake && ctx.isIdle(),
+        deliverAs: "followUp",
+      });
     },
-    schedule: scheduleDelivery,
   });
 
   const injectAtBoundary = async (
@@ -520,24 +563,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     ctx: ExtensionContext,
   ) => {
     if (event.outcome !== "completed") return;
-    const packed = await enqueueDelivery((inflight) => collectPendingLocked(ctx, inflight));
-    if (!packed) return;
-    clearTimeout(coalesceTimer);
-    coalesceTimer = undefined;
-    if (packed.hasMore) scheduleDelivery();
-    return {
-      entries: [
-        ...event.entries,
-        {
-          type: "custom_message" as const,
-          customType: RESULTS_TYPE,
-          content: packed.content,
-          display: true,
-          details: { runIds: packed.runIds, summaries: packed.summaries },
-        },
-      ],
-      continue: true,
-    };
+    return enqueueDelivery(async (inflight) => {
+      const entries = [...event.entries];
+      for (;;) {
+        const packed = await collectPendingLocked(ctx, inflight);
+        if (!packed) break;
+        entries.push({ type: "custom_message", ...resultMessage(packed) });
+        if (!packed.hasMore) break;
+      }
+      if (entries.length === event.entries.length) return;
+      clearTimeout(coalesceTimer);
+      coalesceTimer = undefined;
+      return { entries, ...(piAutoWake ? { continue: true } : {}) };
+    });
   };
 
   const reconcileRuns = async (ctx: ExtensionContext) => {
@@ -633,7 +671,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       await reconcileRuns(ctx);
     }
     updateWidget();
-    await deliverPending(ctx, ctx.isIdle());
+    await deliverPending(ctx, false);
   });
 
   // Deliver finished background results right inside the active loop before the model wraps up.
@@ -657,7 +695,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       });
       return;
     }
-    await deliverPending(ctx, true, { clearInflight: true });
+    await deliverPending(ctx, true);
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -673,6 +711,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     // Detach any surviving background watchers so reload/switch never leaks timers or races.
     for (const entry of Array.from(liveRuns.values())) entry.detach();
     events.stop();
+    await enqueueDelivery(async (inflight) => {
+      inflight.clear();
+    });
+    suppressedDeliveries.clear();
     context = undefined;
   });
 
@@ -783,7 +825,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       }
 
       const outcome = await handle.done;
-      const preview = (outcome.result?.assistantText ?? outcome.run.diagnostic ?? "").trim();
+      const preview =
+        resultProblem(outcome.run, outcome.result) || outcome.result?.assistantText.trim();
       return {
         content: [{ type: "text" as const, text: formatRunResult(outcome.run, outcome.result) }],
         details: {
@@ -811,10 +854,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     renderResult: renderControlResult,
     async execute(_id, input, signal, _onUpdate, ctx) {
       const sessionId = ctx.sessionManager.getSessionId();
-      const owned = (await listRuns()).filter((r) => r.parentSessionId === sessionId);
+      const ownedRuns = async () =>
+        (await listRuns()).filter((r) => r.parentSessionId === sessionId);
 
       if (input.operation === "list") {
-        const summary = owned.slice(-30).map((run) => ({
+        const summary = (await ownedRuns()).slice(-30).map((run) => ({
           runId: run.id,
           label: run.label,
           status: run.status,
@@ -836,7 +880,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       }
 
       if (input.operation === "cancel") {
-        const target = owned.find((r) => r.id === input.runId);
+        const target = (await ownedRuns()).find((r) => r.id === input.runId);
         if (!target) {
           return {
             content: [{ type: "text" as const, text: "cancel refused: unknown runId" }],
@@ -873,72 +917,90 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       }
 
       // operation === "wait"
-      const ids = [...new Set(input.runIds ?? (input.runId ? [input.runId] : []))];
-      const unknown = ids.filter((id) => !owned.some((r) => r.id === id));
-      if (ids.length === 0 || unknown.length > 0) {
+      const requested = new Set(input.runIds ?? (input.runId ? [input.runId] : []));
+      activeWaits.add(requested);
+      try {
+        const ids = [...requested];
+        const owned = await ownedRuns();
+        const unknown = ids.filter((id) => !owned.some((r) => r.id === id));
+        if (ids.length === 0 || unknown.length > 0) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `wait refused: invalid runIds${unknown.length ? ` (${unknown.join(", ")})` : ""}`,
+              },
+            ],
+            details: { operation: "wait" as const, runIds: [] },
+          };
+        }
+
+        const deadline = Date.now() + (input.timeoutSeconds ?? 600) * 1000;
+        const doneItems = new Map<
+          string,
+          { run: RunRecord; result: Awaited<ReturnType<typeof readResult>> }
+        >();
+        const readErrors = new Map<string, string>();
+        while (doneItems.size < ids.length && Date.now() < deadline && !signal?.aborted) {
+          for (const id of ids) {
+            if (doneItems.has(id)) continue;
+            try {
+              const run = await readRun(id);
+              if (isTerminal(run.status)) {
+                const result = await readResult(id);
+                if (!result && run.status === "completed")
+                  throw new Error(`Missing result: ${runPaths(id).result}`);
+                doneItems.set(id, { run, result });
+              }
+            } catch (error) {
+              readErrors.set(id, errorText(error));
+            }
+          }
+          if (readErrors.size || doneItems.size === ids.length) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await delay(Math.min(400, remaining), undefined, { signal }).catch(() => undefined);
+        }
+
+        const packed = packBatchResults(ids.flatMap((id) => doneItems.get(id) ?? []));
+        // Bridge the gap between returning the tool result and Pi persisting it.
+        await enqueueDelivery(async (inflight) => {
+          if (!signal?.aborted) for (const id of packed.runIds) inflight.add(id);
+        });
+        const overflowed = ids.filter((id) => doneItems.has(id) && !packed.runIds.includes(id));
+        const stillRunning = ids.filter((id) => !doneItems.has(id) && !readErrors.has(id));
+        const notes = Array.from(readErrors, ([id, message]) => `wait error: ${id}: ${message}`);
+        if (overflowed.length > 0) {
+          notes.push(
+            `Finished but omitted due to output limit: ${overflowed.join(", ")}. Their results will arrive automatically.`,
+          );
+          scheduleDelivery();
+        }
+        if (stillRunning.length > 0) {
+          notes.push(
+            `Still running: ${stillRunning.join(", ")}. Their results will arrive automatically.`,
+          );
+        }
+        const summary = packed.content || (readErrors.size ? "" : "No runs finished yet.");
         return {
           content: [
             {
               type: "text" as const,
-              text: `wait refused: invalid runIds${unknown.length ? ` (${unknown.join(", ")})` : ""}`,
+              text: [summary, notes.join("\n")].filter(Boolean).join("\n\n"),
             },
           ],
-          details: { operation: "wait" as const, runIds: [] },
+          details: {
+            operation: "wait" as const,
+            runIds: packed.runIds,
+            summaries: packed.summaries,
+            ...(readErrors.size ? { failedReads: [...readErrors.keys()] } : {}),
+            ...(overflowed.length > 0 ? { overflowed } : {}),
+            ...(stillRunning.length > 0 ? { stillRunning } : {}),
+          },
         };
+      } finally {
+        activeWaits.delete(requested);
       }
-
-      const deadline = Date.now() + (input.timeoutSeconds ?? 600) * 1000;
-      const doneItems = new Map<
-        string,
-        { run: RunRecord; result: Awaited<ReturnType<typeof readResult>> }
-      >();
-      const readErrors = new Map<string, string>();
-      while (doneItems.size < ids.length && Date.now() < deadline && !signal?.aborted) {
-        for (const id of ids) {
-          if (doneItems.has(id)) continue;
-          try {
-            const run = await readRun(id);
-            if (isTerminal(run.status)) {
-              doneItems.set(id, { run, result: await readResult(id) });
-            }
-          } catch (error) {
-            readErrors.set(id, errorText(error));
-          }
-        }
-        if (readErrors.size || doneItems.size === ids.length) break;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        await delay(Math.min(400, remaining), undefined, { signal }).catch(() => undefined);
-      }
-
-      const packed = packBatchResults(ids.flatMap((id) => doneItems.get(id) ?? []));
-      const overflowed = ids.filter((id) => doneItems.has(id) && !packed.runIds.includes(id));
-      const stillRunning = ids.filter((id) => !doneItems.has(id) && !readErrors.has(id));
-      const notes = Array.from(readErrors, ([id, message]) => `wait error: ${id}: ${message}`);
-      if (overflowed.length > 0) {
-        notes.push(
-          `Finished but omitted due to output limit: ${overflowed.join(", ")}. Their results will arrive automatically.`,
-        );
-        scheduleDelivery();
-      }
-      if (stillRunning.length > 0) {
-        notes.push(
-          `Still running: ${stillRunning.join(", ")}. Their results will arrive automatically.`,
-        );
-      }
-      const summary = packed.content || (readErrors.size ? "" : "No runs finished yet.");
-      return {
-        content: [
-          { type: "text" as const, text: [summary, notes.join("\n")].filter(Boolean).join("\n\n") },
-        ],
-        details: {
-          operation: "wait" as const,
-          runIds: packed.runIds,
-          ...(readErrors.size ? { failedReads: [...readErrors.keys()] } : {}),
-          ...(overflowed.length > 0 ? { overflowed } : {}),
-          ...(stillRunning.length > 0 ? { stillRunning } : {}),
-        },
-      };
     },
   });
 }

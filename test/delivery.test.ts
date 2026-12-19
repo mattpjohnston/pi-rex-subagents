@@ -150,6 +150,52 @@ describe("delivery & outcomes", () => {
     expect(expanded.join("\n")).toContain("Full raw payload line 1");
   });
 
+  it("surfaces the failure reason in compact background and wait results and opens full mode by default", () => {
+    const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+    const run = makeRun("deadbeefdeadbeefabcd", { status: "failed" });
+    const batch = packBatchResults([
+      {
+        run,
+        result: {
+          ...makeResult(run.id, "partial response"),
+          outcome: "failed",
+          reason: "quota exceeded",
+        },
+      },
+    ]);
+    const message = {
+      role: "custom" as const,
+      customType: RESULTS_TYPE,
+      display: true,
+      timestamp: 0,
+      content: batch.content,
+      details: { ...batch, full: false },
+    };
+    const opts: MessageRenderOptions = {
+      expanded: false,
+      outputPad: 1,
+      keyText: () => "ctrl+o",
+      keyHint: () => "ctrl+o",
+    };
+    const compact = renderSubagentResults(message, opts, theme)?.render(80);
+    expect(compact).toHaveLength(1);
+    expect(compact?.[0]).toContain("quota exceeded");
+    message.details.full = true;
+    expect(renderSubagentResults(message, opts, theme)?.render(80).join("\n")).toContain(
+      "partial response",
+    );
+    const wait = renderControlResult(
+      {
+        content: [{ type: "text", text: batch.content }],
+        details: { ...batch, operation: "wait" },
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      {} as never,
+    ).render(80);
+    expect(wait.join(" ")).toContain("quota exceeded");
+  });
+
   it("renders foreground subagent calls and results compactly unless expanded", () => {
     const theme = {
       fg: (_color: string, text: string) => text,
@@ -365,6 +411,15 @@ describe("delivery & outcomes", () => {
           details: { runIds: ["run-3"] },
         },
       },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "subagent_control",
+          isError: true,
+          details: { operation: "wait", runIds: ["retry"] },
+        },
+      },
     ]);
     expect([...ids].sort()).toEqual(["run-1", "run-2", "run-3"]);
   });
@@ -397,7 +452,6 @@ describe("delivery & outcomes", () => {
         await sendHeld;
         events.push("send:end");
       },
-      schedule: () => undefined,
     });
     const delivering = deliver({}, true);
     await sendStarted;

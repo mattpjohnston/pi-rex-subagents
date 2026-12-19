@@ -74,7 +74,7 @@ export interface BranchNode {
   customType?: string;
   details?: unknown;
   data?: unknown;
-  message?: { role?: string; toolName?: string; details?: unknown };
+  message?: { role?: string; toolName?: string; isError?: boolean; details?: unknown };
 }
 
 export function sanitizeLabel(raw: string | undefined, fallback: string): string {
@@ -264,6 +264,13 @@ export interface BatchSummary {
   runId: string;
   label: string;
   status: RunRecord["status"];
+  problem?: string;
+}
+
+export function resultProblem(run: RunRecord, result: ResultFile | null): string | undefined {
+  if (run.status === "completed" && !run.diagnostic) return undefined;
+  const reason = run.diagnostic?.trim() || result?.reason?.trim() || result?.assistantText.trim();
+  return reason ? sanitizeLabel(reason, "") : undefined;
 }
 
 export function packBatchResults(
@@ -288,15 +295,18 @@ export function packBatchResults(
     const withFull = [...parts, full].join("\n\n---\n\n");
     if (fits(withFull)) {
       parts.push(full);
-      runIds.push(run.id);
-      summaries.push({ runId: run.id, label: run.label, status: run.status });
-      continue;
+    } else {
+      if (!fits([...parts, short].join("\n\n---\n\n"))) break;
+      parts.push(short);
     }
-    const withShort = [...parts, short].join("\n\n---\n\n");
-    if (!fits(withShort)) break;
-    parts.push(short);
     runIds.push(run.id);
-    summaries.push({ runId: run.id, label: run.label, status: run.status });
+    const problem = resultProblem(run, result);
+    summaries.push({
+      runId: run.id,
+      label: run.label,
+      status: run.status,
+      ...(problem ? { problem } : {}),
+    });
   }
   return { content: parts.join("\n\n---\n\n"), runIds, summaries };
 }
@@ -339,24 +349,19 @@ export function createPendingDeliverer<TContext>(options: {
   gate: DeliveryGate;
   collect: (ctx: TContext, inflight: Set<string>) => Promise<DeliveryBatch | null>;
   send: (ctx: TContext, batch: DeliveryBatch, triggerTurn: boolean) => void | Promise<void>;
-  schedule: () => void;
-}): (ctx: TContext, triggerTurn: boolean, options?: { clearInflight?: boolean }) => Promise<void> {
-  return async (ctx, triggerTurn, deliveryOptions) => {
+}): (ctx: TContext, triggerTurn: boolean) => Promise<void> {
+  return async (ctx, triggerTurn) => {
     await options.gate.run(async (inflight) => {
-      if (deliveryOptions?.clearInflight) inflight.clear();
       for (;;) {
         const batch = await options.collect(ctx, inflight);
         if (!batch) return;
         try {
-          const sent = options.send(ctx, batch, triggerTurn);
+          // Append overflow first so a single wake sees the whole backlog.
+          const sent = options.send(ctx, batch, triggerTurn && !batch.hasMore);
           if (sent) await sent;
         } catch (error) {
           for (const id of batch.runIds) inflight.delete(id);
           throw error;
-        }
-        if (triggerTurn) {
-          if (batch.hasMore) options.schedule();
-          return;
         }
         if (!batch.hasMore) return;
       }
@@ -379,7 +384,11 @@ export function deliveredRunIds(branch: readonly BranchNode[]): Set<string> {
     if (entry.type === "custom" && entry.customType === DISMISSED_TYPE) {
       addFrom(entry.data);
     }
-    if (entry.message?.role === "toolResult" && entry.message.toolName === "subagent_control") {
+    if (
+      entry.message?.role === "toolResult" &&
+      entry.message.toolName === "subagent_control" &&
+      !entry.message.isError
+    ) {
       addFrom(entry.message.details);
     }
   }

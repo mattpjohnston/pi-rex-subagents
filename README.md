@@ -87,11 +87,19 @@ Create `~/.pi/agent/subagents/config.json` to set user preferences. `placement` 
   "maxConcurrent": 4,
   "placement": "tab",
   "keepOpen": false,
-  "keepRunsForDays": 30
+  "keepRunsForDays": 30,
+  "piNotifications": "compact",
+  "piAutoWake": true
 }
 ```
 
 `placement` may be `"tab"`, `"split"`, `"float"`, or `"detached"`. The default is `"tab"`. Set `"placement": "float"` to keep parallel workers in drawers rather than sidebar tabs.
+
+Native Rex restore clicks bypass Pi shortcuts. The optional [rex-agents drawer listener](https://github.com/mattpjohnston/rex-agents#native-drawer-clicks) handles both registries, including mixed Pi and rex-agents windows. Run only one listener; you do not need to load a second Pi extension.
+
+`piNotifications` controls background results in Pi. The default `"compact"` shows one line with failure details when available. Press `Ctrl+O` to expand. Use `"full"` to show the result immediately or `"silent"` to hide successful batches. Failures remain visible. All three modes send the same result content to the model.
+
+`piAutoWake` defaults to `true`. Set it to `false` to append results without starting an extra turn, even when Pi is idle. Startup, resume and reload always append pending results without waking Pi. Reload Pi after changing these preferences.
 
 Set `PI_SUBAGENTS_STATE_DIR`, `PI_SUBAGENTS_PI`, or `PI_SUBAGENTS_REX` to override default paths.
 

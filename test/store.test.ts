@@ -73,6 +73,8 @@ describe("store", () => {
       maxConcurrent: 4,
       placement: "tab",
       keepOpen: false,
+      piNotifications: "compact",
+      piAutoWake: true,
       keepRunsForMs: 30 * 86_400_000,
     });
 
@@ -84,8 +86,15 @@ describe("store", () => {
       maxConcurrent: 8,
       placement: "split",
       keepOpen: true,
+      piNotifications: "compact",
+      piAutoWake: true,
       keepRunsForMs: 30 * 86_400_000,
     });
+
+    for (const invalid of [{ piNotifications: "quiet" }, { piAutoWake: "false" }]) {
+      await writeFile(join(dir, "config.json"), JSON.stringify(invalid));
+      await expect(readConfig()).rejects.toThrow(/piNotifications|piAutoWake/);
+    }
 
     await writeFile(join(dir, "config.json"), JSON.stringify({ maxConcurrent: 0 }));
     await expect(readConfig()).rejects.toThrow(/\/maxConcurrent.*>= 1/);

@@ -7,7 +7,7 @@ import type {
   ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import registerExtension from "../src/index.ts";
 import { RESULTS_TYPE } from "../src/launch.ts";
 import { readRun, runPaths, writeResult, writeRun, type RunRecord } from "../src/store.ts";
@@ -53,7 +53,7 @@ async function createRepo() {
   return repo;
 }
 
-function createHarness() {
+function createHarness(mode: ExtensionContext["mode"] = "rpc") {
   const handlers = new Map<
     string,
     ((event: unknown, ctx: ExtensionContext) => Promise<unknown>)[]
@@ -116,6 +116,7 @@ function createHarness() {
   const ctx = {
     cwd: tmp,
     hasUI: true,
+    mode,
     isIdle: () => idle,
     model: { provider: "anthropic", id: "claude-sonnet-4-5" },
     thinkingLevel: "low",
@@ -358,6 +359,152 @@ console.log(JSON.stringify({}));
     await expect(access(worktree.path)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readRun(other.id)).toEqual(other);
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+  });
+
+  async function finish(id: string, outcome: "completed" | "failed" = "completed") {
+    const run = makeRun(id, { background: true, status: outcome, finishedAt: Date.now() });
+    await writeRun(run);
+    await writeResult({
+      version: 2,
+      runId: id,
+      outcome,
+      assistantText: "full answer " + id,
+      stopReason: "stop",
+      reason: outcome === "failed" ? "quota exceeded" : null,
+      sessionFile: null,
+      model: run.model,
+      finishedAt: Date.now(),
+    });
+  }
+
+  it("lets an explicit wait claim only its own answers before Pi saves the tool result", async () => {
+    const h = createHarness();
+    await registerExtension(h.pi);
+    const id = "aaaaaaaaaaaaaaaaaaaa";
+    const other = "bbbbbbbbbbbbbbbbbbbb";
+    await finish(id);
+    await finish(other);
+    const wait = h.tools
+      .get("subagent_control")
+      ?.execute("wait", { operation: "wait", runId: id }, undefined, undefined, h.ctx as never);
+    const boundary = await h.emit("turn_end", { outcome: "completed", entries: [] });
+    expect((await wait)?.details).toMatchObject({ runIds: [id] });
+    expect(boundary).toMatchObject({ entries: [{ details: { runIds: [other] } }] });
+    expect(
+      await h.emit("agent_before_settle", { outcome: "completed", entries: [] }),
+    ).toBeUndefined();
+    h.setIdle(true);
+    await h.emit("agent_settled", { aborted: false });
+    expect(h.sentMessages).toEqual([]);
+  });
+
+  it("does not wake again while a sent message is still absent from the branch", async () => {
+    const h = createHarness();
+    await registerExtension(h.pi);
+    h.setIdle(true);
+    await finish("aaaaaaaaaaaaaaaaaaaa");
+    await h.emit("agent_settled", { aborted: false });
+    expect(h.sentMessages).toMatchObject([{ options: { triggerTurn: true } }]);
+    h.branch.length = 0;
+    await h.emit("agent_settled", { aborted: false });
+    expect(h.sentMessages).toHaveLength(1);
+  });
+
+  it("delivers silent successes without waking and keeps failures visible at either boundary", async () => {
+    const h = createHarness();
+    await mkdir(join(tmp, "state"));
+    await writeFile(
+      join(tmp, "state", "config.json"),
+      JSON.stringify({ piAutoWake: false, piNotifications: "silent" }),
+    );
+    await registerExtension(h.pi);
+    h.setIdle(true);
+    await h.emit("session_start", { reason: "startup" });
+    await finish("aaaaaaaaaaaaaaaaaaaa");
+    await h.emit("agent_settled", { aborted: false });
+    expect(h.sentMessages).toMatchObject([
+      {
+        message: { display: false, content: expect.stringContaining("full answer") },
+        options: { triggerTurn: false },
+      },
+    ]);
+    h.setIdle(false);
+    for (const [event, id, outcome] of [
+      ["turn_end", "bbbbbbbbbbbbbbbbbbbb", "completed"],
+      ["agent_before_settle", "cccccccccccccccccccc", "failed"],
+    ] as const) {
+      await finish(id, outcome);
+      const proposal = await h.emit(event, {
+        outcome: "completed",
+        entries: [{ type: "custom", customType: "other" }],
+      });
+      expect(proposal).toMatchObject({
+        entries: [
+          { customType: "other" },
+          { display: outcome === "failed", content: expect.stringContaining("full answer " + id) },
+        ],
+      });
+      expect(proposal).not.toHaveProperty("continue", true);
+    }
+  });
+
+  it("keeps unreadable answers visible even when a run was marked completed", async () => {
+    const h = createHarness();
+    const id = "aaaaaaaaaaaaaaaaaaaa";
+    await finish(id);
+    await rm(runPaths(id).result);
+    await writeFile(
+      join(tmp, "state", "config.json"),
+      JSON.stringify({ piNotifications: "silent" }),
+    );
+    await registerExtension(h.pi);
+    await h.emit("session_start", { reason: "startup" });
+    expect(h.sentMessages).toMatchObject([
+      { message: { display: true, content: expect.stringContaining("Missing result") } },
+    ]);
+  });
+
+  it("appends startup, resume and reload results quietly even in full mode", async () => {
+    const h = createHarness();
+    await mkdir(join(tmp, "state"));
+    await writeFile(join(tmp, "state", "config.json"), JSON.stringify({ piNotifications: "full" }));
+    await registerExtension(h.pi);
+    h.setIdle(true);
+    for (const [i, reason] of ["startup", "resume", "reload"].entries()) {
+      await finish(String(i).repeat(20));
+      await h.emit("session_start", { reason });
+      expect(h.sentMessages[i]).toMatchObject({
+        message: {
+          display: true,
+          details: { full: true },
+          content: expect.stringContaining("full answer"),
+        },
+        options: { triggerTurn: false },
+      });
+    }
+    expect(h.sentMessages).toHaveLength(3);
+  });
+
+  it("shows waiting runs first in a single active widget line", async () => {
+    await useReconcileRex();
+    const h = createHarness("tui");
+    await registerExtension(h.pi);
+    const rex = { sessionId: "session:p", windowId: "win:1", blockId: "blk:live00" };
+    await writeRun(makeRun("aaaaaaaaaaaaaaaaaaaa", { background: true, rex }));
+    await writeRun(
+      makeRun("bbbbbbbbbbbbbbbbbbbb", {
+        background: true,
+        rex,
+        waiting: { kind: "input", title: "Confirm?", since: 1 },
+      }),
+    );
+    await h.emit("session_start", { reason: "startup" });
+    const widget = h.setWidget.mock.lastCall?.[1] as () => { render(width: number): string[] };
+    await h.emit("session_shutdown", { reason: "reload" });
+    expect(widget().render(80)).toEqual([expect.stringMatching(/2 active.*1 waiting.*run-bbbb/)]);
+    const narrow = widget().render(32);
+    expect(narrow).toHaveLength(1);
+    expect(narrow[0]?.length).toBeLessThanOrEqual(32);
   });
 
   it("returns completed answers around a wait error and leaves the unread result pending", async () => {
@@ -636,13 +783,20 @@ console.log(JSON.stringify({}));
 
       // Now verify idle delivery schedules overflow batches automatically instead of stranding them.
       await rm(join(tmp, "state", "runs", liveId), { recursive: true, force: true });
-      h.branch.length = 0;
-      h.sentMessages.length = 0;
-      h.setIdle(true);
-      await h.emit("session_start", { type: "session_start", reason: "startup" });
+      const overflow = await h.emit("turn_end", { outcome: "completed", entries: [] });
+      assert.isDefined(waitReply);
+      const returned = (waitReply.details as { runIds: string[] }).runIds;
+      expect(overflow).toMatchObject({
+        entries: [{ details: { runIds: finishedIds.filter((id) => !returned.includes(id)) } }],
+      });
+      // A fresh process without any persisted wait result must recover the whole backlog.
+      const fresh = createHarness();
+      await registerExtension(fresh.pi);
+      fresh.setIdle(true);
+      await fresh.emit("session_start", { type: "session_start", reason: "startup" });
       const deliveredIds = () =>
         new Set(
-          h.sentMessages.flatMap(
+          fresh.sentMessages.flatMap(
             (m) => (m.message as { details?: { runIds?: string[] } }).details?.runIds ?? [],
           ),
         );
@@ -651,9 +805,14 @@ console.log(JSON.stringify({}));
         await new Promise((r) => setTimeout(r, 20));
       }
       expect(deliveredIds().size).toBe(260);
-      expect(h.sentMessages.length).toBeGreaterThan(1);
+      expect(fresh.sentMessages.length).toBeGreaterThan(1);
 
-      await h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+      expect(
+        fresh.sentMessages.every(
+          (m) => (m.options as { triggerTurn: boolean }).triggerTurn === false,
+        ),
+      ).toBe(true);
+      await fresh.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
     } finally {
       if (prevCoalesce === undefined) delete process.env.PI_SUBAGENTS_COALESCE_MS;
       else process.env.PI_SUBAGENTS_COALESCE_MS = prevCoalesce;

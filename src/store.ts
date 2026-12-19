@@ -150,6 +150,10 @@ const ConfigFile = Type.Object(
     maxConcurrent: Type.Optional(Type.Integer({ minimum: 1 })),
     placement: Type.Optional(Placement),
     keepOpen: Type.Optional(Type.Boolean()),
+    piNotifications: Type.Optional(
+      Type.Union([Type.Literal("compact"), Type.Literal("full"), Type.Literal("silent")]),
+    ),
+    piAutoWake: Type.Optional(Type.Boolean()),
     keepRunsForDays: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Literal(false)])),
   },
   strict,
@@ -159,6 +163,8 @@ export interface SubagentConfig {
   maxConcurrent: number;
   placement: Placement;
   keepOpen: boolean;
+  piNotifications: NonNullable<Static<typeof ConfigFile>["piNotifications"]>;
+  piAutoWake: boolean;
   keepRunsForMs: number | null;
 }
 
@@ -460,6 +466,8 @@ export async function readConfig(): Promise<SubagentConfig> {
     maxConcurrent: raw.maxConcurrent ?? 4,
     placement: raw.placement ?? "tab",
     keepOpen: raw.keepOpen ?? false,
+    piNotifications: raw.piNotifications ?? "compact",
+    piAutoWake: raw.piAutoWake ?? true,
     keepRunsForMs: keepDays === false ? null : keepDays * 86_400_000,
   };
 }
