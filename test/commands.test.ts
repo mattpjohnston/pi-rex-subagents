@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +11,7 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import registerExtension from "../src/index.ts";
 import { writeRun, type RunRecord } from "../src/store.ts";
+import { createWorktree } from "../src/worktree.ts";
 
 let tmp: string;
 let prevEnv: Record<string, string | undefined>;
@@ -165,6 +168,53 @@ afterEach(async () => {
 });
 
 describe("/subagents command UX", () => {
+  it.each(["before", "during"] as const)(
+    "protects a continuation started %s worktree selection",
+    async (when) => {
+      const repo = join(tmp, "repo");
+      await mkdir(repo);
+      const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args]);
+      git("init", "-q", "-b", "main");
+      git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "base",
+        "--allow-empty",
+      );
+      const id = "11111111111111111111";
+      const { worktree } = await createWorktree(repo, repo, "keep", id);
+      await writeRun(makeRun(id, { worktree, rex: null }));
+      const queue = () =>
+        writeRun(
+          makeRun("22222222222222222222", {
+            status: "queued",
+            rex: null,
+            finishedAt: null,
+            continueFrom: id,
+            continuedWorktree: { path: worktree.path, branch: worktree.branch },
+            cwd: worktree.path,
+            repoRoot: worktree.path,
+          }),
+        );
+      if (when === "before") await queue();
+      const h = createHarness();
+      await registerExtension(h.pi);
+      h.select.mockImplementation(async (_title: string, choices: string[]) => {
+        expect(choices[0]).toContain(when === "before" ? "[running]" : "[clean]");
+        if (when === "during") await queue();
+        return choices[0];
+      });
+      await h.commands.get("subagents")?.handler("worktrees", { ...h.ctx, cwd: repo });
+      expect(h.notify).toHaveBeenCalledWith(expect.stringContaining("still running"), "warning");
+      expect(existsSync(worktree.path)).toBe(true);
+    },
+  );
   it("allows Jump to Rex pane for failed runs, merges live state, and provides dynamic completions", async () => {
     const rexScript = join(tmp, "fake-rex-picker");
     const closedFlag = join(tmp, "picker-closed");

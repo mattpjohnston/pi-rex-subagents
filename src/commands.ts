@@ -38,6 +38,25 @@ export function findRun(
   return null;
 }
 
+async function activeWorktrees(paths: Set<string>, liveRuns: ReadonlyMap<string, ActiveRun>) {
+  const active = new Set<string>();
+  for (const { run } of liveRuns.values()) {
+    const path = run.worktree?.path ?? run.continuedWorktree?.path ?? run.repoRoot;
+    if (path && paths.has(path)) active.add(path);
+  }
+  for (const run of await listRuns()) {
+    const path = run.worktree?.path ?? run.continuedWorktree?.path ?? run.repoRoot;
+    if (!path || !paths.has(path) || active.has(path)) continue;
+    if (isTerminal(run.status) && run.status !== "taken_over" && !run.keptOpenForFocus) continue;
+    if (run.rex) {
+      if ((await observeProcess(run.rex)).process.state !== "exited") active.add(path);
+    } else if (!isTerminal(run.status)) {
+      active.add(path);
+    }
+  }
+  return active;
+}
+
 async function handleWorktrees(
   ctx: ExtensionContext,
   liveRuns: ReadonlyMap<string, ActiveRun>,
@@ -53,23 +72,7 @@ async function handleWorktrees(
     return;
   }
   const wtPaths = new Set(worktrees.map((w) => w.path));
-  const livePaths = new Set<string>();
-  for (const entry of liveRuns.values()) {
-    if (entry.run.worktree?.path && wtPaths.has(entry.run.worktree.path)) {
-      livePaths.add(entry.run.worktree.path);
-    }
-  }
-  for (const run of await listRuns()) {
-    const wtPath = run.worktree?.path;
-    if (!wtPath || !wtPaths.has(wtPath) || livePaths.has(wtPath)) continue;
-    if (isTerminal(run.status) && run.status !== "taken_over" && !run.keptOpenForFocus) continue;
-    if (run.rex) {
-      const obs = await observeProcess(run.rex);
-      if (obs.process.state !== "exited") livePaths.add(wtPath);
-    } else if (!isTerminal(run.status)) {
-      livePaths.add(wtPath);
-    }
-  }
+  const livePaths = await activeWorktrees(wtPaths, liveRuns);
   if (!ctx.hasUI) {
     ctx.ui.notify(
       worktrees
@@ -96,11 +99,21 @@ async function handleWorktrees(
   const picked = await ctx.ui.select("Subagent worktrees (select to remove)", choices);
   if (!picked) return;
 
-  if (picked === pruneAllLabel) {
-    for (const w of removableClean) {
-      await removeSubagentWorktree(repoRoot, w.path, w.branch, false);
+  // The picker and confirmation dialog may stay open while another session starts a run.
+  const removeIfIdle = async (w: (typeof worktrees)[number]) => {
+    if ((await activeWorktrees(new Set([w.path]), liveRuns)).has(w.path)) {
+      ctx.ui.notify(`Cannot remove ${w.branch}: a subagent is still running in it`, "warning");
+      return false;
     }
-    ctx.ui.notify(`Removed ${removableClean.length} clean worktree(s)`, "info");
+    await removeSubagentWorktree(repoRoot, w.path, w.branch, w.dirty);
+    return true;
+  };
+  if (picked === pruneAllLabel) {
+    let removed = 0;
+    for (const w of removableClean) {
+      if (await removeIfIdle(w)) removed++;
+    }
+    ctx.ui.notify(`Removed ${removed} clean worktree(s)`, "info");
     return;
   }
 
@@ -118,8 +131,7 @@ async function handleWorktrees(
     );
     if (!confirmed) return;
   }
-  await removeSubagentWorktree(repoRoot, selected.path, selected.branch, selected.dirty);
-  ctx.ui.notify(`Removed worktree ${selected.branch}`, "info");
+  if (await removeIfIdle(selected)) ctx.ui.notify(`Removed worktree ${selected.branch}`, "info");
 }
 
 async function focusRun(run: RunRecord, ctx: ExtensionContext): Promise<void> {

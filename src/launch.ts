@@ -576,12 +576,16 @@ export async function launchSubagent(options: {
       throw new Error(`Session file for run ${prev.id} does not exist on disk: ${sessionFile}`);
     }
     continueSessionFile = sessionFile;
-    if (prev.worktree && prev.worktree.removedAt === undefined && !input.cwd && !input.worktree) {
-      const wtStat = await stat(prev.worktree.path).catch(() => null);
+    const kept =
+      prev.worktree?.removedAt === undefined
+        ? (prev.worktree ?? prev.continuedWorktree)
+        : undefined;
+    if (kept && !input.cwd && !input.worktree) {
+      const wtStat = await stat(kept.path).catch(() => null);
       if (wtStat?.isDirectory()) {
-        requestedCwd = await realpath(prev.worktree.path);
+        requestedCwd = await realpath(kept.path);
         baseRepo = await findRepoRoot(requestedCwd);
-        continuedWorktree = { path: prev.worktree.path, branch: prev.worktree.branch };
+        continuedWorktree = { path: kept.path, branch: kept.branch };
       }
     }
   }

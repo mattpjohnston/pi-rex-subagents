@@ -926,7 +926,7 @@ console.log(JSON.stringify({}));
     expect((await readRun(handle.run.id)).status).toBe("failed");
   });
 
-  it("validates continueFrom sessionFile before spawning Rex and reuses/surfaces kept worktree", async () => {
+  it.each(["original", "continued"])("validates and reuses a %s worktree", async (kind) => {
     const repo = join(tmp, "repo-cont");
     await mkdir(repo);
     execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
@@ -995,13 +995,17 @@ console.log(JSON.stringify({}));
       keepOpen: false,
       model: { provider: "anthropic", model: "claude-sonnet-4-5", thinking: "low" },
       continueFrom: null,
-      worktree: {
-        path: wtPath,
-        branch: "subagent/prev-wt",
-        base: "HEAD",
-        repository: repo,
-        keptReason: "unmerged commits on branch",
-      },
+      ...(kind === "continued"
+        ? { continuedWorktree: { path: wtPath, branch: "subagent/prev-wt" } }
+        : {
+            worktree: {
+              path: wtPath,
+              branch: "subagent/prev-wt",
+              base: "HEAD",
+              repository: repo,
+              keptReason: "unmerged commits on branch",
+            },
+          }),
       rex: null,
       status: "completed",
       waiting: null,
