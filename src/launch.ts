@@ -231,7 +231,12 @@ export function formatRunResult(run: RunRecord, result?: ResultFile | null): str
   }
   if (run.diagnostic) lines.push(`Diagnostic: ${run.diagnostic}`);
   if (result?.reason && run.status !== "cancelled") lines.push(`Reason: ${result.reason}`);
-  if (result?.assistantText) lines.push("", result.assistantText);
+  if (result?.assistantText) {
+    // Lead with short answers. Keep recovery paths ahead of potentially truncated output.
+    const answer = result.assistantText;
+    if (answer.length <= 1000 && answer.split("\n").length <= 8) lines.splice(2, 0, "", answer, "");
+    else lines.push("", answer);
+  }
   return cappedText(lines.join("\n"));
 }
 

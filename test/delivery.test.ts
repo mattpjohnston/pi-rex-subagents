@@ -91,6 +91,7 @@ describe("delivery & outcomes", () => {
     expect(text).toContain("subagent/fix");
     expect(text).toContain("src/app.ts | 10 ++++++++++");
     expect(text).toContain("Implemented fix.");
+    expect(text.indexOf("Implemented fix.")).toBeLessThan(text.indexOf("Session:"));
   });
 
   it("packs multiple results under the byte cap, falling back to path-only entries", () => {
