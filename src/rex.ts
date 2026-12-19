@@ -3,7 +3,14 @@ import { EventEmitter } from "node:events";
 import { delimiter } from "node:path";
 import { createInterface } from "node:readline";
 import { Type } from "typebox";
-import { parse, type Placement, type RexLocation } from "./store.ts";
+import {
+  errorText,
+  isTakenOver,
+  listRuns,
+  parse,
+  type Placement,
+  type RexLocation,
+} from "./store.ts";
 
 export interface ProcessStatus {
   state: "live" | "exited" | "unknown";
@@ -286,6 +293,23 @@ export async function locateBlock(
   return null;
 }
 
+interface OpenPaneOptions {
+  sessionId: string;
+  parentWindowId?: string | null;
+  parentBlockId?: string;
+  label: string;
+  cwd: string;
+  placement: Placement;
+  keepOpen: boolean;
+  argv: string[];
+}
+
+interface OpenedPane {
+  location: RexLocation;
+  placement: Placement;
+  warning?: string;
+}
+
 async function openTabPane(options: {
   sessionId: string;
   parentWindowId?: string | null;
@@ -294,7 +318,7 @@ async function openTabPane(options: {
   keepOpen: boolean;
   argv: string[];
   detached?: boolean;
-}): Promise<RexLocation> {
+}): Promise<OpenedPane> {
   const { sessionId, parentWindowId, label, cwd, keepOpen, argv, detached } = options;
   const safeLabel = label.startsWith("-") ? ` ${label}` : label;
   const path = childPath();
@@ -323,14 +347,10 @@ async function openTabPane(options: {
   if (detached) {
     try {
       await rexApiCall("session.detach_block", { session_id: sessionId, block_id: blockId });
-      await rexApiCall("session.set_block_label", {
-        session_id: sessionId,
-        block_id: blockId,
-        label,
-      });
-      return { sessionId, windowId: null, blockId };
+      await setBlockLabel(sessionId, blockId, label);
+      return { location: { sessionId, windowId: null, blockId }, placement: "detached" };
     } catch {
-      return opened;
+      // Detach failed; block remains in its window as a tab.
     }
   }
   if (parentWindowId) {
@@ -347,19 +367,10 @@ async function openTabPane(options: {
       }
     }
   }
-  return opened;
+  return { location: opened, placement: "tab" };
 }
 
-export async function openPane(options: {
-  sessionId: string;
-  parentWindowId?: string | null;
-  parentBlockId?: string;
-  label: string;
-  cwd: string;
-  placement: Placement;
-  keepOpen: boolean;
-  argv: string[];
-}): Promise<RexLocation> {
+export async function openPaneWithPlacement(options: OpenPaneOptions): Promise<OpenedPane> {
   const { sessionId, parentWindowId, parentBlockId, label, cwd, placement, keepOpen, argv } =
     options;
 
@@ -418,7 +429,7 @@ export async function openPane(options: {
     const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
     if (typeof blockId !== "string") throw new Error("Rex split returned no block ID");
     const located = await locateBlock(blockId, sessionId).catch(() => null);
-    return located ?? { sessionId, windowId: null, blockId };
+    return { location: located ?? { sessionId, windowId: null, blockId }, placement: "split" };
   }
 
   if (placement === "float") {
@@ -426,18 +437,6 @@ export async function openPane(options: {
     const path = childPath();
     const parent = await locateBlock(parentBlockId, sessionId);
     if (!parent?.windowId) throw new Error("Parent pane is not inside a Rex window");
-    const view = await sessionView(sessionId).catch(() => null);
-    const parentWin = view?.windows.find((w) => w.windowId === parent.windowId);
-    if (parentWin?.layers.some((l) => l.kind === "floating" && l.blocks.length > 0)) {
-      return openTabPane({
-        sessionId,
-        parentWindowId: parent.windowId,
-        label,
-        cwd,
-        keepOpen,
-        argv,
-      });
-    }
     const reply = await rexApiCall("session.new_layer", {
       session_id: sessionId,
       window_id: parent.windowId,
@@ -458,17 +457,27 @@ export async function openPane(options: {
       },
     });
     const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
-    const layerId = typeof reply.layer_id === "string" ? reply.layer_id : null;
+    const layerId =
+      typeof reply.layer_id === "string" && reply.layer_id.length > 0 ? reply.layer_id : null;
     if (typeof blockId !== "string") throw new Error("Rex new_layer returned no block ID");
-    if (layerId) {
-      await setLayerState(sessionId, layerId, "minimized", false).catch(() => undefined);
-    }
-    return {
+    const created: RexLocation = {
       sessionId,
       windowId: parent.windowId,
       blockId,
       ...(layerId ? { layerId } : {}),
     };
+    // The worker is already running. A display failure must not lose its handle or kill it.
+    try {
+      if (!layerId) throw new Error("Rex returned no layer ID");
+      await setLayerState(sessionId, layerId, "minimized", false);
+    } catch (error) {
+      return {
+        location: created,
+        placement: "float",
+        warning: `Could not minimize ${label}: ${errorText(error)}`,
+      };
+    }
+    return { location: created, placement: "float" };
   }
 
   return openTabPane({
@@ -480,6 +489,12 @@ export async function openPane(options: {
     argv,
     detached: placement === "detached",
   });
+}
+
+export async function openPane(options: OpenPaneOptions): Promise<RexLocation> {
+  const pane = await openPaneWithPlacement(options);
+  if (pane.warning) process.stderr.write(pane.warning + "\n");
+  return pane.location;
 }
 
 export async function listAllBlockLocations(): Promise<Map<string, RexLocation> | null> {
@@ -556,6 +571,24 @@ export async function closeBlock(location: RexLocation): Promise<void> {
   }
 }
 
+/** Intersect persisted ownership with live single-block layers. Never hide a mixed layer. */
+export async function ownedDrawers(sessionId: string, win: SessionViewWindow) {
+  const runs = new Map(
+    (await listRuns())
+      .filter((r) => r.rex?.sessionId === sessionId && r.status !== "taken_over")
+      .map((r) => [r.rex?.blockId, r]),
+  );
+  const drawers = [];
+  for (const layer of win.layers) {
+    if (layer.kind !== "floating" || layer.blocks.length !== 1) continue;
+    const run = runs.get(layer.blocks[0]?.blockId);
+    if (run?.rex && !(await isTakenOver(run.id))) {
+      drawers.push({ layer, run, blockId: run.rex.blockId });
+    }
+  }
+  return drawers;
+}
+
 export async function focusBlock(location: RexLocation, anchorBlockId?: string): Promise<void> {
   let target = location;
   if (target.windowId === null) {
@@ -570,25 +603,14 @@ export async function focusBlock(location: RexLocation, anchorBlockId?: string):
     target = relocated;
   }
   const view = await sessionView(target.sessionId).catch(() => null);
-  let layerIdToExpand: string | null = null;
-  let foundInView = false;
-  if (view) {
-    for (const win of view.windows) {
-      const layer = win.layers.find((l) => l.blocks.some((b) => b.blockId === target.blockId));
-      if (layer) {
-        foundInView = true;
-        if (layer.kind === "floating" && layer.state === "minimized") {
-          layerIdToExpand = layer.layerId;
-        }
-        break;
-      }
-    }
-  }
-  if (!foundInView && target.layerId) {
-    layerIdToExpand = target.layerId;
-  }
-  if (layerIdToExpand) {
-    await setLayerState(target.sessionId, layerIdToExpand, "normal", true).catch(() => undefined);
+  const win = view?.windows.find((w) =>
+    w.layers.some((l) => l.blocks.some((b) => b.blockId === target.blockId)),
+  );
+  const layer = win?.layers.find((l) => l.blocks.some((b) => b.blockId === target.blockId));
+  if (layer?.kind === "floating" && layer.state === "minimized") {
+    await setLayerState(target.sessionId, layer.layerId, "normal", true);
+  } else if (!layer && target.layerId) {
+    await setLayerState(target.sessionId, target.layerId, "normal", true);
   }
   await rexApiCall("session.focus_block", {
     session_id: target.sessionId,
@@ -598,9 +620,18 @@ export async function focusBlock(location: RexLocation, anchorBlockId?: string):
     "do",
     "session.select",
     `session_id=${target.sessionId}`,
-    `window_id=${target.windowId}`,
+    `window_id=${win?.windowId ?? target.windowId}`,
     "--json",
   ]);
+  if (win && layer?.kind === "floating" && layer.blocks.length === 1) {
+    const drawers = await ownedDrawers(target.sessionId, win);
+    if (!drawers.some((d) => d.blockId === target.blockId)) return;
+    for (const sibling of drawers) {
+      if (sibling.blockId !== target.blockId && sibling.layer.state !== "minimized") {
+        await setLayerState(target.sessionId, sibling.layer.layerId, "minimized", false);
+      }
+    }
+  }
 }
 
 export async function screenTail(location: RexLocation, lines = 15): Promise<string | null> {

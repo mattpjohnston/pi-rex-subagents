@@ -19,7 +19,7 @@ import { Type, type Static } from "typebox";
 import {
   closeBlock,
   observeProcess,
-  openPane,
+  openPaneWithPlacement,
   requireLocalRex,
   screenTail,
   type BlockEvent,
@@ -680,7 +680,7 @@ export async function launchSubagent(options: {
     if (signal?.aborted) throw new Error("Aborted before launch");
 
     const argv = await buildChildArgv(run, entry, input.task, continueSessionFile);
-    run.rex = await openPane({
+    const opened = await openPaneWithPlacement({
       sessionId: rex.sessionId,
       parentWindowId: rex.windowId,
       parentBlockId: rex.blockId ?? process.env.REX_BLOCK,
@@ -690,6 +690,12 @@ export async function launchSubagent(options: {
       keepOpen,
       argv,
     });
+    run.rex = opened.location;
+    run.placement = opened.placement;
+    if (opened.warning) {
+      run.diagnostic = opened.warning;
+      ctx.ui?.notify(opened.warning, "warning");
+    }
     if (signal?.aborted) throw new Error("Aborted during launch");
     run.status = "running";
     await writeRun(run);

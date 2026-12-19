@@ -48,11 +48,21 @@ function fakeModel(provider: string, id: string): Model<Api> {
 async function createFakeRex(
   logPath: string,
   mode: "complete" | "crash" | "hold",
+  fault?: "narrow" | "session.detach_block" | "session.set_block_label" | "session.set_layer_state",
 ): Promise<string> {
   const script = join(tmp, `fake-rex-${mode}`);
   const code = `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
+const fault = ${JSON.stringify(fault)};
+if (fault === "narrow" && args[6] === "size") {
+  console.log(JSON.stringify({columns: 80, rows: 24}));
+  process.exit(0);
+}
+if (fault && args[0] === "api" && args[2] === fault) {
+  console.error("Rex rejected " + fault);
+  process.exit(1);
+}
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
 
 if (args[0] === "whoami") {
@@ -77,7 +87,7 @@ if (args[0] === "split") {
   process.exit(0);
 }
 if (args[0] === "api" && args[1] === "call" && args[2] === "session.new_layer") {
-  console.log(JSON.stringify({ block_ids: ["blk:float"] }));
+  console.log(JSON.stringify({ layer_id: "layer:1", block_ids: ["blk:float"] }));
   process.exit(0);
 }
 if (args[0] === "api" && args[1] === "call" && (args[2] === "session.detach_block" || args[2] === "session.set_block_label")) {
@@ -333,6 +343,40 @@ describe("launch", () => {
     expect(calls).toContain('"split"');
     expect(calls).toContain('"session.new_layer"');
     expect(calls).toContain('"session.detach_block"');
+  });
+
+  it.each([
+    ["split", "narrow", "tab"],
+    ["detached", "session.detach_block", "tab"],
+    ["detached", "session.set_block_label", "detached"],
+    ["float", "session.set_layer_state", "float"],
+  ] as const)("persists the actual %s placement after %s", async (placement, fault, expected) => {
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(join(tmp, "rex.log"), "complete", fault);
+    const handle = await launchSubagent({
+      input: { task: "probe", placement, background: true },
+      ctx: fakeCtx(tmp),
+      entry: "/ext/index.ts",
+      events,
+      gate: new ConcurrencyGate(),
+      liveRuns: new Map(),
+      reservedRepos: new Map(),
+    });
+    await writeResult({
+      version: 2,
+      runId: handle.run.id,
+      outcome: "completed",
+      assistantText: "ok",
+      stopReason: "stop",
+      reason: null,
+      sessionFile: null,
+      model: handle.run.model,
+      finishedAt: Date.now(),
+    });
+    const { run } = await handle.done;
+    expect(run.status).toBe("completed");
+    expect((await readRun(run.id)).placement).toBe(expected);
+    expect(run.rex?.windowId === null).toBe(expected === "detached");
+    if (placement === "float") expect(run.diagnostic).toContain("session.set_layer_state");
   });
 
   it("captures terminal tail when child crashes before writing a result", async () => {
@@ -1334,7 +1378,7 @@ console.log(JSON.stringify({ ok: true }));
       state: "minimized",
     });
 
-    // 5. Float falls back to adjacent tab if an active floating layer already exists in parent window.
+    // 5. Float opens a second minimized floating layer when one already exists in parent window.
     const existingFloatLog = join(tmp, "rex-float-exists.log");
     process.env.PI_SUBAGENTS_REX = await makeLayoutRex("rex-float-exists", {
       logPath: existingFloatLog,
@@ -1359,7 +1403,7 @@ console.log(JSON.stringify({ ok: true }));
         ],
       },
     });
-    const fallbackFloatLoc = await openPane({
+    const secondFloatLoc = await openPane({
       sessionId: "session:1",
       parentWindowId: "win:parent",
       parentBlockId: "blk:parent",
@@ -1369,10 +1413,25 @@ console.log(JSON.stringify({ ok: true }));
       keepOpen: false,
       argv: ["/usr/bin/env", "pi"],
     });
-    expect(fallbackFloatLoc.blockId).toBe("blk:newtab");
+    expect(secondFloatLoc).toEqual({
+      sessionId: "session:1",
+      windowId: "win:parent",
+      blockId: "blk:newfloat",
+      layerId: "layer:float1",
+    });
+    expect("placement" in secondFloatLoc).toBe(false);
     const existingFloatCalls = await readCalls(existingFloatLog);
-    expect(existingFloatCalls.some((a) => a[2] === "session.new_layer")).toBe(false);
-    expect(existingFloatCalls.some((a) => a[0] === "window" && a[1] === "new")).toBe(true);
+    expect(existingFloatCalls.some((a) => a[2] === "session.new_layer")).toBe(true);
+    expect(existingFloatCalls.some((a) => a[0] === "window" && a[1] === "new")).toBe(false);
+    const secondMinCall = existingFloatCalls.find(
+      (a) => a[0] === "api" && a[2] === "session.set_layer_state",
+    );
+    expect(secondMinCall).toBeDefined();
+    expect(JSON.parse(secondMinCall?.[3] ?? "{}")).toEqual({
+      session_id: "session:1",
+      layer_id: "layer:float1",
+      state: "minimized",
+    });
 
     // Minimized floating block is NOT considered focused even if focused_block_id matches.
     expect(
@@ -1384,12 +1443,13 @@ console.log(JSON.stringify({ ok: true }));
     ).toBe(false);
 
     // focusBlock expands a minimized floating layer before focusing it.
+    const callsBeforeFocus = await readCalls(existingFloatLog);
     await focusBlock({
       sessionId: "session:1",
       windowId: "win:parent",
       blockId: "blk:float0",
     });
-    const focusCalls = await readCalls(existingFloatLog);
+    const focusCalls = (await readCalls(existingFloatLog)).slice(callsBeforeFocus.length);
     const expandIdx = focusCalls.findIndex(
       (a) => a[0] === "api" && a[2] === "session.set_layer_state",
     );

@@ -171,13 +171,18 @@ local function next_waiting(ctx)
       end
     end
     if win then
+      -- Pi can identify sibling agent drawers; the standalone Rex action cannot.
+      if target.layer_kind == "floating" and rex.args and rex.args.defer_float then
+        return {status = "float", sessionId = target.session_id, windowId = win, blockId = target.block_id}
+      end
       if target.layer_id and target.layer_kind == "floating" and target.layer_state == "minimized" then
-        rex.call("session.set_layer_state", {
+        local restored, restore_err = rex.call("session.set_layer_state", {
           session_id = target.session_id,
           layer_id = target.layer_id,
           state = "normal",
           focus = true,
         })
+        if not restored then return {status = "error", error = tostring(restore_err)} end
       end
       rex.session.focus_block{session_id = target.session_id, block_id = target.block_id}
       rex.client.queue("session.select", {session_id = target.session_id, window_id = win})

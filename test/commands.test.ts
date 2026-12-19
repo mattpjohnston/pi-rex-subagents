@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, readFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -51,6 +51,7 @@ function createHarness() {
     string,
     ((event: unknown, ctx: ExtensionContext) => Promise<unknown>)[]
   >();
+  const shortcuts = new Map<string, (ctx: ExtensionContext) => Promise<void> | void>();
   const tools = new Map<string, ToolDefinition>();
   const commands = new Map<
     string,
@@ -82,6 +83,12 @@ function createHarness() {
       return () => undefined;
     },
     registerMessageRenderer: () => undefined,
+    registerShortcut(
+      key: string,
+      options: { handler: (ctx: ExtensionContext) => Promise<void> | void },
+    ) {
+      shortcuts.set(key, options.handler);
+    },
     registerTool: (def: ToolDefinition) => {
       tools.set(def.name, def);
     },
@@ -140,7 +147,7 @@ function createHarness() {
     }
   };
 
-  return { pi, tools, commands, ctx, notify, select, setWidget, emit };
+  return { pi, tools, commands, shortcuts, ctx, notify, select, setWidget, emit };
 }
 
 beforeEach(async () => {
@@ -215,6 +222,58 @@ describe("/subagents command UX", () => {
       expect(existsSync(worktree.path)).toBe(true);
     },
   );
+  it("cycles live Pi drawers by creation time, not layer order, and skips unrelated panes", async () => {
+    const log = join(tmp, "actions");
+    const rex = join(tmp, "drawer-rex");
+    const layers = ["a", "c", "b", "logs", "taken"].map((name) => ({
+      layer_id: name,
+      kind: "floating",
+      state: name === "a" || name === "c" ? "minimized" : "normal",
+      blocks: [{ block_id: "blk:" + name }],
+    }));
+    for (const [index, name] of ["a", "b", "c", "taken"].entries()) {
+      await writeRun(
+        makeRun(String(index + 1).repeat(20), {
+          createdAt: index + 1,
+          status: name === "taken" ? "taken_over" : "running",
+          placement: "float",
+          rex: { sessionId: "session:p", windowId: "win:1", blockId: "blk:" + name },
+        }),
+      );
+    }
+    await writeFile(
+      rex,
+      `#!/usr/bin/env node
+const args=process.argv.slice(2);
+if(args[0]==="whoami") console.log(JSON.stringify({endpoint:"unix:/tmp/fake.sock",session_id:"session:p",window_id:"win:1",block_id:"blk:b"}));
+else if(args[0]==="do" && args.includes("defer_float=true")) console.log(JSON.stringify({status:"float", sessionId:"session:p", windowId:"win:1", blockId:"blk:c"}));
+else if(args[2]==="session.view") console.log(JSON.stringify({active_window_id:"win:1",windows:[{window_id:"win:1",focused_block_id:"blk:b",layers:${JSON.stringify(layers)}}]}));
+else {
+ if(args[2]==="session.set_layer_state") {
+   const {layer_id,state}=JSON.parse(args[3]);
+   require("node:fs").appendFileSync(${JSON.stringify(log)},layer_id+":"+state+"\\n");
+ }
+ console.log("{}");
+}
+`,
+      { mode: 0o755 },
+    );
+    process.env.PI_SUBAGENTS_REX = rex;
+    const h = createHarness();
+    await registerExtension(h.pi);
+    await h.commands.get("subagents")?.handler("drawer next", h.ctx);
+    await h.shortcuts.get("ctrl+alt+left")?.(h.ctx);
+    await h.shortcuts.get("ctrl+alt+d")?.(h.ctx);
+    await h.commands.get("subagents")?.handler("go next", h.ctx);
+    const actions = (await readFile(log, "utf8")).trim().split("\n");
+    expect(actions.filter((s) => s.endsWith(":normal"))).toEqual([
+      "c:normal",
+      "a:normal",
+      "c:normal",
+    ]);
+    expect(actions.filter((s) => s.endsWith(":minimized"))).toEqual(Array(4).fill("b:minimized"));
+  });
+
   it("allows Jump to Rex pane for failed runs, merges live state, and provides dynamic completions", async () => {
     const rexScript = join(tmp, "fake-rex-picker");
     const closedFlag = join(tmp, "picker-closed");

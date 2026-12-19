@@ -8,7 +8,11 @@ import {
   listAllBlockLocations,
   locateBlock,
   observeProcess,
+  ownedDrawers,
+  requireLocalRex,
   rexJson,
+  sessionView,
+  setLayerState,
 } from "./rex.ts";
 import { errorText, isTerminal, listRuns, runPaths, type RunRecord } from "./store.ts";
 import { findRepoRoot, listSubagentWorktrees, removeSubagentWorktree } from "./worktree.ts";
@@ -163,6 +167,55 @@ function mergeSessionRuns(
   return [...merged.values()];
 }
 
+const drawerKeys = [
+  ["next", "ctrl+alt+right", 1],
+  ["previous", "ctrl+alt+left", -1],
+  ["toggle", "ctrl+alt+d", 0],
+] as const;
+
+async function navigateDrawer(step: number, ctx: ExtensionContext) {
+  try {
+    const who = await requireLocalRex();
+    const view = await sessionView(who.sessionId);
+    const win = view.windows.find((w) => w.windowId === (who.windowId ?? view.activeWindowId));
+    if (!win) throw new Error("No current Rex window");
+    const drawers = await ownedDrawers(who.sessionId, win);
+    const visible =
+      drawers.find((d) => d.blockId === win.focusedBlockId && d.layer.state !== "minimized") ??
+      drawers.findLast((d) => d.layer.state !== "minimized");
+    if (!step && visible) {
+      await setLayerState(who.sessionId, visible.layer.layerId, "minimized", false);
+      return;
+    }
+    // Rex keeps the most recently raised layer last; cycle in stable creation order.
+    const current = visible ?? drawers.at(-1);
+    if (!current) {
+      ctx.ui.notify("No Pi drawers in this window", "info");
+      return;
+    }
+    drawers.sort((a, b) => a.run.createdAt - b.run.createdAt || a.run.id.localeCompare(b.run.id));
+    const target = drawers[(drawers.indexOf(current) + step + drawers.length) % drawers.length];
+    if (target)
+      await focusBlock({
+        sessionId: who.sessionId,
+        windowId: win.windowId,
+        blockId: target.blockId,
+        layerId: target.layer.layerId,
+      });
+  } catch (error) {
+    ctx.ui.notify(`Could not navigate drawers: ${errorText(error)}`, "error");
+  }
+}
+
+export function registerDrawerShortcuts(pi: ExtensionAPI) {
+  for (const [action, key, step] of drawerKeys) {
+    pi.registerShortcut?.(key, {
+      description: `Pi drawer: ${action}`,
+      handler: (ctx) => navigateDrawer(step, ctx),
+    });
+  }
+}
+
 export function registerCommands(
   pi: ExtensionAPI,
   liveRuns: Map<string, ActiveRun>,
@@ -172,7 +225,7 @@ export function registerCommands(
 ): void {
   pi.registerCommand("subagents", {
     description:
-      "Manage subagents: /subagents [go <label|id|next> | cancel <label|id> | worktrees | clear]",
+      "Manage subagents: /subagents [go <label|id|next> | drawer <next|previous|toggle> | cancel <label|id> | worktrees | clear]",
     getArgumentCompletions: async (prefix) => {
       if (prefix.startsWith("go ")) {
         const query = prefix.slice(3).toLowerCase();
@@ -216,16 +269,23 @@ export function registerCommands(
           .filter((item) => item.value.slice(7).toLowerCase().startsWith(query));
       }
 
-      const subcommands = ["go next", "go ", "cancel ", "worktrees", "clear"];
+      const subcommands = [
+        "go next",
+        "go ",
+        "cancel ",
+        "worktrees",
+        "clear",
+        ...drawerKeys.map(([name]) => `drawer ${name}`),
+      ];
       return subcommands
         .filter((cmd) => cmd.startsWith(prefix))
         .map((value) => ({ value, label: value.trim() }));
     },
     handler: async (args, ctx) => {
       const trimmed = args.trim();
+      const action = drawerKeys.find(([name]) => trimmed === `drawer ${name}`);
+      if (action) return navigateDrawer(action[2], ctx);
       const sessionId = ctx.sessionManager.getSessionId();
-      const owned = mergeSessionRuns(await listRuns(), liveRuns, sessionId);
-
       if (trimmed === "worktrees") {
         await handleWorktrees(ctx, liveRuns);
         return;
@@ -237,10 +297,23 @@ export function registerCommands(
           const result = await rexJson([
             "do",
             script,
+            "defer_float=true",
             ...(process.env.REX_BLOCK ? [`anchor=${process.env.REX_BLOCK}`] : []),
             "--json",
           ]);
-          if (result.status === "error") {
+          if (
+            result.status === "float" &&
+            typeof result.sessionId === "string" &&
+            typeof result.windowId === "string" &&
+            typeof result.blockId === "string"
+          ) {
+            await focusBlock({
+              sessionId: result.sessionId,
+              windowId: result.windowId,
+              blockId: result.blockId,
+            });
+            ctx.ui.notify("Jumped to oldest waiting terminal", "info");
+          } else if (result.status === "error") {
             ctx.ui.notify(`Could not jump to waiting terminal: ${String(result.error)}`, "error");
           } else {
             ctx.ui.notify(
@@ -256,6 +329,7 @@ export function registerCommands(
         return;
       }
 
+      const owned = mergeSessionRuns(await listRuns(), liveRuns, sessionId);
       if (trimmed.startsWith("go ")) {
         const target = findRun(owned, trimmed.slice(3).trim(), liveRuns);
         if (!target) {
@@ -318,7 +392,7 @@ export function registerCommands(
 
       if (trimmed) {
         ctx.ui.notify(
-          "Usage: /subagents [go <label|id|next> | cancel <label|id> | worktrees | clear]",
+          "Usage: /subagents [go <label|id|next> | drawer <next|previous|toggle> | cancel <label|id> | worktrees | clear]",
           "error",
         );
         return;
