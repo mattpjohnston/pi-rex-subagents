@@ -97,6 +97,11 @@ if (args[0] === "events") {
 if (args[0] === "window" && args[1] === "new") {
   const opened = { window_id: "win:1", block_ids: [paneId("blk:tab")] };
   if (fault?.opening) {
+    // A lost notification must fail the awaited launch before Vitest tears down its environment.
+    setTimeout(() => {
+      fs.writeSync(2, "Opening handshake timed out\\n");
+      process.exit(1);
+    }, 2000);
     fs.watch(fault.resume).once("change", () => reply(opened));
     fs.writeFileSync(fault.opening, "1");
     return;
