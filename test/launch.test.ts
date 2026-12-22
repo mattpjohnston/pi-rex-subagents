@@ -1,11 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, watch, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it } from "vitest";
 import {
   attachToRun,
   buildChildArgv,
@@ -18,6 +18,7 @@ import {
 import { focusBlock, isBlockFocused, openPane, requireLocalRex, RexEvents } from "../src/rex.ts";
 import type { Placement } from "../src/store.ts";
 import {
+  listRuns,
   markTakenOver,
   readRun,
   runPaths,
@@ -48,84 +49,98 @@ function fakeModel(provider: string, id: string): Model<Api> {
 async function createFakeRex(
   logPath: string,
   mode: "complete" | "crash" | "hold",
-  fault?: "narrow" | "session.detach_block" | "session.set_block_label" | "session.set_layer_state",
+  fault?:
+    | "narrow"
+    | "session.detach_block"
+    | "session.set_block_label"
+    | "session.set_layer_state"
+    | { opening: string; resume: string },
 ): Promise<string> {
   const script = join(tmp, `fake-rex-${mode}`);
   const code = `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 const fault = ${JSON.stringify(fault)};
-if (fault === "narrow" && args[6] === "size") {
-  console.log(JSON.stringify({columns: 80, rows: 24}));
+const state = ${JSON.stringify(mode)};
+function reply(data) {
+  fs.writeSync(1, JSON.stringify(data) + "\\n");
   process.exit(0);
 }
+// A completed pane exits independently of past runs without result files.
+function paneId(fallback) {
+  if (state !== "complete") return fallback;
+  const argv = args[0] === "api" ? JSON.parse(args[3]).layout.block.options.command : args;
+  const runId = argv.find(arg => arg.startsWith("PI_SUBAGENTS_RUN_ID=")).split("=")[1];
+  return "blk:" + runId;
+}
+if (fault === "narrow" && args[6] === "size") {
+  reply({columns: 80, rows: 24});
+}
 if (fault && args[0] === "api" && args[2] === fault) {
-  console.error("Rex rejected " + fault);
+  fs.writeSync(2, "Rex rejected " + fault + "\\n");
   process.exit(1);
 }
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
 
 if (args[0] === "whoami") {
-  console.log(JSON.stringify({
+  reply({
     endpoint: "unix:/tmp/fake-rex.sock",
     session_id: "session:parent",
     window_id: "win:parent",
     block_id: "block:parent",
-  }));
-  process.exit(0);
+  });
 }
 if (args[0] === "events") {
   setInterval(() => {}, 60000);
   return;
 }
 if (args[0] === "window" && args[1] === "new") {
-  console.log(JSON.stringify({ window_id: "win:1", block_ids: ["blk:tab"] }));
-  process.exit(0);
+  const opened = { window_id: "win:1", block_ids: [paneId("blk:tab")] };
+  if (fault?.opening) {
+    // A lost notification must fail the awaited launch before Vitest tears down its environment.
+    setTimeout(() => {
+      fs.writeSync(2, "Opening handshake timed out\\n");
+      process.exit(1);
+    }, 2000);
+    fs.watch(fault.resume).once("change", () => reply(opened));
+    fs.writeFileSync(fault.opening, "1");
+    return;
+  }
+  reply(opened);
 }
 if (args[0] === "split") {
-  console.log(JSON.stringify({ block_ids: ["blk:split"] }));
-  process.exit(0);
+  reply({ block_ids: [paneId("blk:split")] });
 }
 if (args[0] === "api" && args[1] === "call" && args[2] === "session.new_layer") {
-  console.log(JSON.stringify({ layer_id: "layer:1", block_ids: ["blk:float"] }));
-  process.exit(0);
+  reply({ layer_id: "layer:1", block_ids: [paneId("blk:float")] });
 }
 if (args[0] === "api" && args[1] === "call" && (args[2] === "session.detach_block" || args[2] === "session.set_block_label")) {
-  console.log(JSON.stringify({ ok: true }));
-  process.exit(0);
+  reply({ ok: true });
 }
 if (args[0] === "block" && args[1] === "inspect") {
   const blockId = args[4];
-  console.log(JSON.stringify({ session_id: args[3], block: { block_id: blockId, window_id: blockId === "blk:detached" ? null : "win:1" } }));
-  process.exit(0);
+  reply({ session_id: args[3], block: { block_id: blockId, window_id: blockId === "blk:detached" ? null : "win:1" } });
 }
 const closedFile = ${JSON.stringify(join(tmp, `closed-${mode}.txt`))};
 if (args[0] === "block" && args[1] === "call" && args[6] === "process") {
-  const state = ${JSON.stringify(mode)};
-  const isClosed = fs.existsSync(closedFile);
-  if (state === "crash" || isClosed) {
-    console.log(JSON.stringify({ last_exit: { exit_code: state === "crash" ? 1 : 0 } }));
-  } else if (state === "complete") {
+  if (state === "crash") reply({ last_exit: { exit_code: 1 } });
+  if (fs.existsSync(closedFile)) reply({ last_exit: { exit_code: 0 } });
+  if (state === "complete") {
     const runsDir = ${JSON.stringify(join(tmp, "state", "runs"))};
-    const ids = fs.existsSync(runsDir) ? fs.readdirSync(runsDir) : [];
-    const done = ids.length > 0 && ids.every((id) =>
-      fs.existsSync(runsDir + "/" + id + "/result.json")
-    );
-    console.log(JSON.stringify(done ? { last_exit: { exit_code: 0 } } : { child: { pid: 999999 } }));
-  } else {
-    console.log(JSON.stringify({ child: { pid: 999999 } }));
+    const runId = args[5].split(":")[1];
+    if (fs.existsSync(runsDir + "/" + runId + "/result.json")) reply({ last_exit: { exit_code: 0 } });
   }
-  process.exit(0);
+  reply({ child: { pid: 999999 } });
 }
 if (args[0] === "block" && args[1] === "close") {
   fs.writeFileSync(closedFile, "1");
   process.exit(0);
 }
 if (args[0] === "capture") {
-  console.log("Error: invalid API key\\n");
+  fs.writeSync(1, "Error: invalid API key\\n");
   process.exit(0);
 }
-console.log(JSON.stringify({}));
+reply({});
 `;
   await writeFile(script, code, { mode: 0o755 });
   await chmod(script, 0o755);
@@ -745,66 +760,36 @@ console.log(JSON.stringify({}));
 
   it("cancels newly opened pane if background launch signal aborts during openPane", async () => {
     const log = join(tmp, "rex-bg-abort.log");
-    const marker = join(tmp, "open-started");
-    const rexScript = join(tmp, "fake-rex-bg-abort");
-    await writeFile(
-      rexScript,
-      `#!/usr/bin/env node
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
-if (args[0] === "whoami") {
-  console.log(JSON.stringify({ endpoint: "unix:/tmp/fake-rex.sock", session_id: "session:p", window_id: "win:p", block_id: "block:p" }));
-  process.exit(0);
-}
-if (args[0] === "window" && args[1] === "new") {
-  fs.writeFileSync(${JSON.stringify(marker)}, "1");
-  setTimeout(() => {
-    console.log(JSON.stringify({ window_id: "win:1", block_ids: ["blk:bg-abort"] }));
-    process.exit(0);
-  }, 120);
-  return;
-}
-if (args[0] === "block" && args[1] === "inspect") {
-  console.log(JSON.stringify({ session_id: args[3], block: { block_id: args[4], window_id: "win:1" } }));
-  process.exit(0);
-}
-if (args[0] === "block" && args[1] === "call") {
-  const closed = fs.existsSync(${JSON.stringify(join(tmp, "bg-abort-closed"))});
-  console.log(JSON.stringify(closed ? { last_exit: { exit_code: 0 } } : { child: { pid: 999999 } }));
-  process.exit(0);
-}
-if (args[0] === "block" && args[1] === "close") {
-  fs.writeFileSync(${JSON.stringify(join(tmp, "bg-abort-closed"))}, "1");
-  process.exit(0);
-}
-console.log(JSON.stringify({}));
-`,
-      { mode: 0o755 },
-    );
-    await chmod(rexScript, 0o755);
-    process.env.PI_SUBAGENTS_REX = rexScript;
+    const opening = join(tmp, "open-started");
+    const resume = join(tmp, "resume-open");
+    await writeFile(opening, "");
+    await writeFile(resume, "");
+    process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "hold", { opening, resume });
 
+    // Hold the reply until the abort has happened, even if the test process is descheduled.
     const ac = new AbortController();
-    const launchPromise = launchSubagent({
-      input: { task: "bg task", label: "bg-abort", background: true },
-      ctx: fakeCtx(tmp),
-      entry: "/ext/index.ts",
-      events,
-      gate: new ConcurrencyGate(),
-      liveRuns: new Map(),
-      reservedRepos: new Map(),
-      signal: ac.signal,
+    const watcher = watch(opening).once("change", () => {
+      ac.abort();
+      writeFileSync(resume, "1");
     });
-
-    while (!existsSync(marker)) {
-      await new Promise((r) => setTimeout(r, 10));
+    try {
+      const launchPromise = launchSubagent({
+        input: { task: "bg task", label: "bg-abort", background: true },
+        ctx: fakeCtx(tmp),
+        entry: "/ext/index.ts",
+        events,
+        gate: new ConcurrencyGate(),
+        liveRuns: new Map(),
+        reservedRepos: new Map(),
+        signal: ac.signal,
+      });
+      await expect(launchPromise).rejects.toThrow(/Abort/i);
+    } finally {
+      watcher.close();
     }
-    ac.abort();
-
-    await expect(launchPromise).rejects.toThrow(/Abort/i);
     const calls = await readFile(log, "utf8");
     expect(calls).toContain('"block","close"');
+    expect(await listRuns()).toMatchObject([{ label: "bg-abort", status: "cancelled" }]);
   });
 
   it("signals the entire process group and waits for SIGKILL reap even when keepOpen is true", async () => {
@@ -973,12 +958,12 @@ console.log(JSON.stringify({}));
   it.each(["original", "continued"])("validates and reuses a %s worktree", async (kind) => {
     const repo = join(tmp, "repo-cont");
     await mkdir(repo);
-    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
-    execFileSync("git", ["-C", repo, "config", "user.email", "t@e.com"]);
-    execFileSync("git", ["-C", repo, "config", "user.name", "T"]);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repo, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    git("init", "-q", "-b", "main");
     await writeFile(join(repo, "a.txt"), "hi\n");
-    execFileSync("git", ["-C", repo, "add", "."]);
-    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
+    git("add", ".");
+    git("-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "--no-gpg-sign", "-qm", "init");
 
     const log = join(tmp, "rex-cont.log");
     process.env.PI_SUBAGENTS_REX = await createFakeRex(log, "complete");
@@ -1022,7 +1007,7 @@ console.log(JSON.stringify({}));
 
     // 2) Continuing from a kept worktree run defaults cwd to that kept worktree and surfaces it.
     const wtPath = join(tmp, "repo-cont.worktrees", "prev-wt");
-    execFileSync("git", ["-C", repo, "worktree", "add", "-q", "-b", "subagent/prev-wt", wtPath]);
+    git("worktree", "add", "-q", "-b", "subagent/prev-wt", wtPath);
     const sessionFile = join(tmp, "prev-session.jsonl");
     await writeFile(sessionFile, "{}\n");
     const wtRunId = "abcdef1234567890abcd";
@@ -1081,6 +1066,17 @@ console.log(JSON.stringify({}));
       finishedAt: Date.now(),
     });
     const contOutcome = await contHandle.done;
+    expect(contOutcome.run.status).toBe("completed");
+    const opened = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[])
+      .find(([command, action]) => command === "window" && action === "new");
+    assert.isDefined(opened);
+    const cwd = opened.indexOf("-c");
+    const fork = opened.indexOf("--fork");
+    expect(opened.slice(cwd, cwd + 2)).toEqual(["-c", wtPath]);
+    expect(opened.slice(fork, fork + 2)).toEqual(["--fork", sessionFile]);
     const formatted = formatRunResult(contOutcome.run, contOutcome.result);
     expect(formatted).toContain(wtPath);
     expect(formatted).toContain("subagent/prev-wt");
